@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Translator</title>
+  <style>
+    :root {
+      --ink: #1c2330; --muted: #5d6778; --line: #dfe3ea; --bg: #f5f6f9;
+      --card: #fff; --accent: #1f5fd1; --ok: #1a7f4b; --warn: #9a6400; --bad: #b3261e;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); line-height: 1.45; }
+    main { max-width: 880px; margin: 0 auto; padding: 2rem 1rem 4rem; }
+    h1 { font-size: 1.7rem; margin: 0 0 .25rem; }
+    h2 { font-size: 1.15rem; margin: 0 0 1rem; }
+    .intro { color: var(--muted); margin: 0 0 1.75rem; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1.25rem 1.4rem; margin-bottom: 1.5rem; }
+    label { display: block; font-weight: 600; font-size: .9rem; margin-bottom: .3rem; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    .field { margin-bottom: 1rem; }
+    input, select, button { font: inherit; }
+    input[type=file], input[type=password], select { width: 100%; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+    .hint { color: var(--muted); font-size: .85rem; margin-top: .3rem; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: .6rem 1.3rem; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    progress { width: 100%; height: .6rem; margin-top: 1rem; }
+    #message { margin: .9rem 0 0; min-height: 1.4em; }
+    #message.error { color: var(--bad); }
+    #message.success { color: var(--ok); }
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+    th, td { padding: .6rem .5rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    tr:last-child td { border-bottom: 0; }
+    td.title { font-weight: 600; word-break: break-word; }
+    .status { font-size: .85rem; font-weight: 600; white-space: nowrap; }
+    .status.done { color: var(--ok); }
+    .status.working { color: var(--warn); }
+    .status.failed { color: var(--bad); }
+    a.watch { color: var(--accent); font-weight: 600; text-decoration: none; white-space: nowrap; }
+    a.watch:hover { text-decoration: underline; }
+    .empty { color: var(--muted); margin: 0; }
+    .list-head { display: flex; justify-content: space-between; align-items: baseline; }
+    .list-head span { color: var(--muted); font-size: .85rem; }
+    @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } .when { display: none; } }
+  </style>
+</head>
+
+<body>
+  <main>
+    <h1>Video Translator</h1>
+    <p class="intro">Upload a video and get it back dubbed and subtitled in another language.</p>
+
+    <section id="upload-section">
+      <h2>Translate a video</h2>
+      <p id="uploads-off" class="empty" hidden>Uploads are switched off on this site. You can still watch the videos below.</p>
+      <form id="upload-form" hidden>
+        <div class="field">
+          <label for="file">Video</label>
+          <input type="file" id="file" required>
+          <div class="hint" id="file-hint"></div>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="source">Language spoken in the video</label>
+            <select id="source" required></select>
+          </div>
+          <div class="field">
+            <label for="target">Dub it into</label>
+            <select id="target" required></select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="code">Access code</label>
+          <input type="password" id="code" required autocomplete="off">
+        </div>
+        <button type="submit" id="submit">Upload and translate</button>
+        <progress id="progress" value="0" max="100" hidden></progress>
+        <p id="message" role="status"></p>
+      </form>
+    </section>
+
+    <section>
+      <div class="list-head">
+        <h2>Translated videos</h2>
+        <span id="updated"></span>
+      </div>
+      <p id="empty" class="empty">Loading…</p>
+      <table id="videos" hidden>
+        <thead>
+          <tr><th>Video</th><th>Languages</th><th class="when">Started</th><th>Status</th><th></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    const REFRESH_MS = 15000;
+    const el = (id) => document.getElementById(id);
+    let config = null;
+    let refreshUntil = 0;   // keep refreshing until this time after an upload
+    let timer = null;
+
+    async function api(path, options) {
+      const response = await fetch(path, options);
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.message || 'Something went wrong (' + response.status + ').');
+      return body;
+    }
+
+    function fillSelect(select, options, selected) {
+      for (const [value, label] of Object.entries(options)) {
+        const option = new Option(label, value, false, value === selected);
+        select.add(option);
+      }
+    }
+
+    function showMessage(text, kind) {
+      el('message').textContent = text;
+      el('message').className = kind || '';
+    }
+
+    async function loadConfig() {
+      config = await api('/api/config');
+      if (!config.uploads_enabled) {
+        el('uploads-off').hidden = false;
+        return;
+      }
+      fillSelect(el('source'), config.source_languages, 'en-US');
+      fillSelect(el('target'), config.target_languages, 'es');
+      el('file').accept = config.file_types.map((type) => '.' + type).join(',');
+      el('file-hint').textContent = config.file_types.join(' or ').toUpperCase() + ', up to ' + config.max_upload_mb + ' MB.';
+      el('upload-form').hidden = false;
+    }
+
+    const STATUS = {
+      COMPLETED: ['Ready', 'done'],
+      PROCESSING: ['Processing…', 'working'],
+      FAILED: ['Failed', 'failed'],
+      TIMED_OUT: ['Timed out', 'failed'],
+      ABORTED: ['Cancelled', 'failed'],
+    };
+
+    function renderVideos(videos) {
+      const body = el('videos').tBodies[0];
+      body.replaceChildren();
+      for (const video of videos) {
+        const row = body.insertRow();
+        const cell = (text, className) => {
+          const td = row.insertCell();
+          td.textContent = text;
+          if (className) td.className = className;
+          return td;
+        };
+        cell(video.title || video.job_id, 'title');
+        cell((video.source_language || '?') + ' → ' + (video.target_language_name || video.target_language || '?'));
+        cell(video.created_at ? new Date(video.created_at).toLocaleString() : '', 'when');
+        const [label, kind] = STATUS[video.job_status] || [video.job_status || 'Unknown', 'working'];
+        cell(label, 'status ' + kind);
+        const action = row.insertCell();
+        if (video.job_status === 'COMPLETED' && video.playback_url) {
+          const link = document.createElement('a');
+          link.className = 'watch';
+          link.textContent = 'Watch';
+          // Keep the visitor on this site whatever address was stored.
+          link.href = 'player.html' + new URL(video.playback_url).search;
+          action.append(link);
+        }
+      }
+      el('videos').hidden = videos.length === 0;
+      el('empty').hidden = videos.length > 0;
+      el('empty').textContent = 'No videos yet.';
+      el('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    }
+
+    async function loadVideos() {
+      clearTimeout(timer);
+      let working = false;
+      try {
+        const { videos } = await api('/api/videos');
+        renderVideos(videos);
+        working = videos.some((video) => video.job_status === 'PROCESSING');
+      } catch (error) {
+        el('empty').hidden = false;
+        el('empty').textContent = 'Could not load the list: ' + error.message;
+      }
+      // Refresh by itself while something is in progress.
+      if (working || Date.now() < refreshUntil) timer = setTimeout(loadVideos, REFRESH_MS);
+    }
+
+    function uploadToS3(upload, file) {
+      return new Promise((resolve, reject) => {
+        const form = new FormData();
+        for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+        form.append('file', file);   // S3 requires the file to be the last field
+        const request = new XMLHttpRequest();
+        request.open('POST', upload.url);
+        request.upload.onprogress = (event) => {
+          if (event.lengthComputable) el('progress').value = (event.loaded / event.total) * 100;
+        };
+        request.onload = () => request.status >= 200 && request.status < 300
+          ? resolve()
+          : reject(new Error('The upload was rejected (' + request.status + ').'));
+        request.onerror = () => reject(new Error('The upload failed. Check your connection and try again.'));
+        request.send(form);
+      });
+    }
+
+    el('upload-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const file = el('file').files[0];
+      if (!file) return;
+      if (file.size > config.max_upload_mb * 1024 * 1024) {
+        showMessage('That video is larger than ' + config.max_upload_mb + ' MB.', 'error');
+        return;
+      }
+      el('submit').disabled = true;
+      el('progress').value = 0;
+      el('progress').hidden = false;
+      showMessage('Uploading…');
+      try {
+        const upload = await api('/api/uploads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file_name: file.name,
+            source_language: el('source').value,
+            target_language: el('target').value,
+            access_code: el('code').value,
+          }),
+        });
+        await uploadToS3(upload, file);
+        showMessage('Uploaded. Translation has started and usually takes a few minutes; the video will appear in the list below.', 'success');
+        el('file').value = '';
+        refreshUntil = Date.now() + 2 * 60 * 1000;
+        timer = setTimeout(loadVideos, 4000);
+      } catch (error) {
+        showMessage(error.message, 'error');
+      } finally {
+        el('submit').disabled = false;
+        el('progress').hidden = true;
+      }
+    });
+
+    loadConfig().catch((error) => {
+      el('uploads-off').hidden = false;
+      el('uploads-off').textContent = 'Could not load the upload form: ' + error.message;
+    });
+    loadVideos();
+  </script>
+</body>
+
+</html>

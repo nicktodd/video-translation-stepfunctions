@@ -3,131 +3,583 @@ Transform: AWS::Serverless-2016-10-31
 Description: >
   video-translate-transcode
 
-  Sample SAM Template for video-translate-transcode
+  Translates a video into another language. Upload a video and the pipeline
+  produces an HLS stream with a dubbed audio track and translated subtitles.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address to notify when a translation job fails.
+  WorkFileRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: Days to keep intermediate files (transcripts, subtitles, audio) before deleting them.
+  UploadAccessCode:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      Code people must enter on the web page to upload a video. Uploads cost
+      money to process, so they are switched off while this is empty.
+  MaxUploadMb:
+    Type: Number
+    Default: 500
+    MinValue: 1
+    MaxValue: 5000
+    Description: Largest video, in megabytes, that can be uploaded from the web page.
+  ApiDeploymentType:
+    Type: String
+    Default: Canary10Percent5Minutes
+    AllowedValues:
+      - Canary10Percent5Minutes
+      - Canary10Percent10Minutes
+      - Canary10Percent15Minutes
+      - Canary10Percent30Minutes
+      - Linear10PercentEvery1Minute
+      - Linear10PercentEvery2Minutes
+      - Linear10PercentEvery3Minutes
+      - Linear10PercentEvery10Minutes
+      - AllAtOnce
+    Description: >-
+      How CodeDeploy moves traffic to a new version of the web API function.
+      The default sends 10% of requests to the new version for 5 minutes and
+      rolls back automatically if it reports errors. Use AllAtOnce to skip the wait.
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
 
 Globals:
   Function:
-    Environment:
-      # Currently these are only used by final Lambda. However, they can all be amended to use these variables
-      Variables:
-        SOURCE_VIDEO_BUCKET: transcribe.input.conygre.com
-        TRANSCRIBED_TEXT_BUCKET: transcribe.json.conygre.com
-        TRANSLATED_SUBTITLES_BUCKET: transcribe.srt.conygre.com
-        SSML_BUCKET: transcribe.ssml.conygre.com
-        POLLY_AUDIO_BUCKET: transcribe.audio.conygre.com
-        FINAL_OUTPUT_BUCKET: transcribe.output.conygre.com
+    Runtime: python3.13
+    Architectures: [arm64]
+    Handler: lambda_function.lambda_handler
+    MemorySize: 256
+    Timeout: 60
+    Tracing: Active
 
 Resources:
+  # ---------------------------------------------------------------------
+  # Storage
+  # ---------------------------------------------------------------------
+
+  # input/  - upload videos here to start a job
+  # work/   - intermediate files, one folder per job, deleted automatically
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      # Lets the web page upload straight to the bucket. Only requests with a
+      # signed, short-lived upload link from the API are accepted.
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [POST]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireWorkFiles
+            Status: Enabled
+            Prefix: work/
+            ExpirationInDays: !Ref WorkFileRetentionDays
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  # Finished HLS output and the player page. Private; served through CloudFront.
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  OutputBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OutputBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${OutputBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  # One item per translation job, shown in the web page's list.
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+
+  # ---------------------------------------------------------------------
+  # Delivery
+  # ---------------------------------------------------------------------
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-output"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} translated video output"
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: output
+            DomainName: !GetAtt OutputBucket.RegionalDomainName
+            OriginAccessControlId: !Ref OriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          - Id: api
+            DomainName: !Sub "${WebApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: output
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          # AWS managed policy "CachingOptimized"
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CacheBehaviors:
+          # The web page calls the API on the same address, under /api/.
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            # AWS managed policies "CachingDisabled" and "AllViewerExceptHostHeader"
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+  # ---------------------------------------------------------------------
+  # Workflow
+  # ---------------------------------------------------------------------
+
   VideoTranslaterStateMachine:
-    Type: AWS::Serverless::StateMachine # More info about State Machine Resource: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-statemachine.html
+    Type: AWS::Serverless::StateMachine
     Properties:
       DefinitionUri: statemachine/video-transcode.asl.json
       DefinitionSubstitutions:
-        TranscriptionFunctionArn: !GetAtt TranscriptionFunction.Arn
-        TranslateAndSubtitleFunctionArn: !GetAtt TranslateAndSubtitleFunction.Arn
-        SSMLFunctionArn: !GetAtt SSMLFunction.Arn
-        SSMLToPollyFunctionArn: !GetAtt SSMLToPollyFunction.Arn
-        MediaConvertFunctionArn: !GetAtt MediaConvertFunction.Arn
-        WebContentUpdaterFunctionArn: !GetAtt WebContentUpdaterFunction.Arn
-        
-        
-      Policies: # Find out more about SAM policy templates: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-policy-templates.html
+        PrepareJobFunctionArn: !GetAtt PrepareJobFunction.Arn
+        TranslateSubtitlesFunctionArn: !GetAtt TranslateSubtitlesFunction.Arn
+        CreateSsmlFunctionArn: !GetAtt CreateSsmlFunction.Arn
+        StartSpeechFunctionArn: !GetAtt StartSpeechFunction.Arn
+        MediaConvertRoleArn: !GetAtt MediaConvertRole.Arn
+        MediaConvertQueueArn: !Sub "arn:${AWS::Partition}:mediaconvert:${AWS::Region}:${AWS::AccountId}:queues/Default"
+        JobsTableName: !Ref JobsTable
+      Tracing:
+        Enabled: true
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      Events:
+        # Uploading a video under input/ starts a job.
+        VideoUploaded:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.s3]
+              detail-type: [Object Created]
+              detail:
+                bucket:
+                  name: [!Ref MediaBucket]
+                object:
+                  key: [{ prefix: input/ }]
+                  size: [{ numeric: [">", 0] }]
+      Policies:
         - LambdaInvokePolicy:
-            FunctionName: !Ref TranscriptionFunction
+            FunctionName: !Ref PrepareJobFunction
         - LambdaInvokePolicy:
-            FunctionName: !Ref TranslateAndSubtitleFunction
+            FunctionName: !Ref TranslateSubtitlesFunction
         - LambdaInvokePolicy:
-            FunctionName: !Ref SSMLFunction
+            FunctionName: !Ref CreateSsmlFunction
         - LambdaInvokePolicy:
-            FunctionName: !Ref SSMLToPollyFunction
-        - LambdaInvokePolicy:
-            FunctionName: !Ref MediaConvertFunction
-        - LambdaInvokePolicy:
-            FunctionName: !Ref WebContentUpdaterFunction
+            FunctionName: !Ref StartSpeechFunction
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: Transcribe
+              Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: "*"
+            # Transcribe reads the video and writes the transcript using the
+            # permissions of whoever started the job, i.e. this state machine.
+            - Sid: TranscribeReadsVideo
+              Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${MediaBucket.Arn}/*"
+            - Sid: TranscribeWritesTranscript
+              Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/work/*"
+            - Sid: RecordJobStatus
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt JobsTable.Arn
+            - Sid: PollySpeechStatus
+              Effect: Allow
+              Action: polly:GetSpeechSynthesisTask
+              Resource: "*"
+            - Sid: MediaConvert
+              Effect: Allow
+              Action:
+                - mediaconvert:CreateJob
+                - mediaconvert:GetJob
+                - mediaconvert:CancelJob
+              Resource: "*"
+            - Sid: PassMediaConvertRole
+              Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt MediaConvertRole.Arn
+              Condition:
+                StringEquals:
+                  iam:PassedToService: mediaconvert.amazonaws.com
+            # Step Functions uses this managed rule to learn when the
+            # MediaConvert job has finished.
+            - Sid: MediaConvertCompletionRule
+              Effect: Allow
+              Action:
+                - events:PutTargets
+                - events:PutRule
+                - events:DescribeRule
+              Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForMediaConvertJobRule"
+            - Sid: Tracing
+              Effect: Allow
+              Action:
+                - xray:PutTraceSegments
+                - xray:PutTelemetryRecords
+                - xray:GetSamplingRules
+                - xray:GetSamplingTargets
+              Resource: "*"
+            - Sid: Logging
+              Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
 
-
-
-  TranscriptionFunction:
-    Type: AWS::Serverless::Function # More info about Function Resource: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-function.html
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
     Properties:
-      CodeUri: functions/lambda1_s3_trigger_transcription/
-      Handler: lambda_function.lambda_handler
-      Runtime: python3.8
+      RetentionInDays: 30
+
+  # The role MediaConvert itself uses to read inputs and write the output.
+  MediaConvertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: mediaconvert.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MediaAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${MediaBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${OutputBucket.Arn}/*"
+
+  # ---------------------------------------------------------------------
+  # Functions
+  # ---------------------------------------------------------------------
+
+  PrepareJobFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Validates the request and decides the languages, voice and file locations for a job.
+      CodeUri: functions/prepare_job/
       Timeout: 10
       Environment:
         Variables:
-          OUTPUT_BUCKET: transcribe.json.conygre.com
-          INPUT_BUCKET: transcribe.input.conygre.com
-      Policies: !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
+          MEDIA_BUCKET: !Ref MediaBucket
+          OUTPUT_BUCKET: !Ref OutputBucket
+          CDN_DOMAIN: !GetAtt Distribution.DomainName
 
-  TranslateAndSubtitleFunction:
+  TranslateSubtitlesFunction:
     Type: AWS::Serverless::Function
     Properties:
-      CodeUri: functions/lambda2_json_to_srt/
-      Handler: lambda_function.lambda_handler
-      Runtime: python3.8
+      Description: Converts the transcript into original and translated subtitle files.
+      CodeUri: functions/translate_subtitles/
+      # One Translate call per subtitle, so long videos need time.
+      Timeout: 900
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/work/*"
+            - Effect: Allow
+              Action: translate:TranslateText
+              Resource: "*"
+
+  CreateSsmlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Converts the translated subtitles into SSML for Polly.
+      CodeUri: functions/create_ssml/
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/work/*"
+
+  StartSpeechFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Starts the Polly task that creates the dubbed audio.
+      CodeUri: functions/start_speech/
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            # PutObject is needed because Polly writes the audio file using
+            # the permissions of whoever started the task.
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/work/*"
+            - Effect: Allow
+              Action: polly:StartSpeechSynthesisTask
+              Resource: "*"
+
+  # ---------------------------------------------------------------------
+  # Web page backend
+  # ---------------------------------------------------------------------
+
+  WebApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  WebApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Lists translated videos and issues upload links for the web page.
+      CodeUri: functions/web_api/
+      Timeout: 10
+      # Canary release. Each code change is published as a new version and
+      # CodeDeploy shifts the "live" alias to it gradually. If the alarm
+      # below fires during the shift, CodeDeploy puts the old version back
+      # and the stack update rolls back.
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: !Ref ApiDeploymentType
+        Alarms:
+          - !Ref WebApiCanaryErrorsAlarm
+      Environment:
+        Variables:
+          MEDIA_BUCKET: !Ref MediaBucket
+          JOBS_TABLE: !Ref JobsTable
+          UPLOAD_ACCESS_CODE: !Ref UploadAccessCode
+          MAX_UPLOAD_MB: !Ref MaxUploadMb
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:Scan
+              Resource: !GetAtt JobsTable.Arn
+            # Upload links can only do what this function is allowed to do.
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/input/*"
+      Events:
+        GetConfig:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebApi
+            Path: /api/config
+            Method: GET
+        ListVideos:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebApi
+            Path: /api/videos
+            Method: GET
+        CreateUpload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebApi
+            Path: /api/uploads
+            Method: POST
+
+  # Watches only the version that is being rolled out, so a handful of
+  # canary requests failing is enough to trigger a rollback.
+  WebApiCanaryErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The newest version of the web API function is returning errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WebApiFunction
+        - Name: Resource
+          Value: !Sub "${WebApiFunction}:live"
+        - Name: ExecutedVersion
+          Value: !GetAtt WebApiFunction.Version.Version
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  RecordFailureFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Marks a job as failed in the jobs table so the web page shows it.
+      CodeUri: functions/web_api/
+      Handler: lambda_function.record_failure
       Timeout: 10
       Environment:
         Variables:
-          OUTPUT_BUCKET: transcribe.srt.conygre.com
-          INPUT_BUCKET: transcribe.json.conygre.com
-      Policies: !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
+          JOBS_TABLE: !Ref JobsTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        ExecutionFailed:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.states]
+              detail-type: [Step Functions Execution Status Change]
+              detail:
+                stateMachineArn: [!Ref VideoTranslaterStateMachine]
+                status: [FAILED, TIMED_OUT, ABORTED]
 
-  SSMLFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      CodeUri: functions/lambda3_srt_to_ssml/
-      Handler: lambda_function.lambda_handler
-      Runtime: python3.8
-      Timeout: 10
-      Environment:
-        Variables:
-          OUTPUT_BUCKET: transcribe.ssml.conygre.com
-          INPUT_BUCKET: transcribe.srt.conygre.com
-      Policies: !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
+  # ---------------------------------------------------------------------
+  # Failure notifications
+  # ---------------------------------------------------------------------
 
-  SSMLToPollyFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      CodeUri: functions/lambda4_ssml_to_speech_Polly/
-      Handler: lambda_function.lambda_handler
-      Runtime: python3.8
-      Timeout: 10
-      Environment:
-        Variables:
-          OUTPUT_BUCKET: transcribe.audio.conygre.com
-          INPUT_BUCKET: transcribe.ssml.conygre.com
-      Policies: !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
+  FailureTopic:
+    Type: AWS::SNS::Topic
 
-  MediaConvertFunction:
-    Type: AWS::Serverless::Function
+  FailureEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
     Properties:
-      CodeUri: functions/lambda5_mediaconvert/
-      Handler: lambda_handler.handler
-      Runtime: nodejs16.x
-      Environment:
-        Variables:
-          MEDIA_CONVERT_ROLE: arn:aws:iam::963778699255:role/MediaConvertAWSDefined
-          MEDIA_CONVERT_URL: https://vasjpylpa.mediaconvert.us-east-1.amazonaws.com
-          MEDIA_CONVERT_QUEUE: arn:aws:mediaconvert:us-east-1:963778699255:queues/Default
-      Timeout: 10
-      Policies: 
-        - !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
-        - !Sub "arn:aws:iam::aws:policy/AWSElementalMediaConvertFullAccess"
+      TopicArn: !Ref FailureTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
 
-  WebContentUpdaterFunction:
-    Type: AWS::Serverless::Function
+  FailureTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
     Properties:
-      CodeUri: functions/lambda6_update_web/
-      Handler: lambda_handler.handler
-      Runtime: nodejs16.x
-      Timeout: 10
-      Policies: 
-        - !Sub "arn:aws:iam::${AWS::AccountId}:policy/S3_Transcribe_Policy"
-        - !Sub "arn:aws:iam::aws:policy/AWSElementalMediaConvertFullAccess"
+      Topics: [!Ref FailureTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref FailureTopic
+
+  # Catches every way a job can end badly, including timeouts.
+  ExecutionFailedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Notify when a video translation job fails, times out or is aborted.
+      EventPattern:
+        source: [aws.states]
+        detail-type: [Step Functions Execution Status Change]
+        detail:
+          stateMachineArn: [!Ref VideoTranslaterStateMachine]
+          status: [FAILED, TIMED_OUT, ABORTED]
+      Targets:
+        - Id: FailureTopic
+          Arn: !Ref FailureTopic
+          InputTransformer:
+            InputPathsMap:
+              name: $.detail.name
+              status: $.detail.status
+              arn: $.detail.executionArn
+            InputTemplate: '"Video translation job <name> ended with status <status>. Execution: <arn>"'
 
 Outputs:
+  MediaBucketName:
+    Description: Upload videos to the input/ folder of this bucket to translate them.
+    Value: !Ref MediaBucket
+  OutputBucketName:
+    Description: Bucket holding the finished video streams and the player page.
+    Value: !Ref OutputBucket
+  WebsiteUrl:
+    Description: The web page for uploading videos and watching the results.
+    Value: !Sub "https://${Distribution.DomainName}"
   VideoTranslaterStateMachineArn:
-    Description: "Video Transcoder State Machine"
+    Description: The state machine that runs the translation workflow.
     Value: !Ref VideoTranslaterStateMachine
-  
+  FailureTopicArn:
+    Description: SNS topic that receives a message when a job fails.
+    Value: !Ref FailureTopic

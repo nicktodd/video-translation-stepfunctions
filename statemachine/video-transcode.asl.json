@@ -1,100 +1,603 @@
 {
-    "Comment": "A state machine that runs a video transcode and translation service.",
-    "StartAt": "Run the Transcription",
+    "Comment": "Transcribes a video, translates it, creates a dubbed audio track and subtitles, and packages the result as HLS.",
+    "StartAt": "Prepare Job",
+    "TimeoutSeconds": 14400,
     "States": {
-        "Run the Transcription": {
+        "Prepare Job": {
             "Type": "Task",
-            "Resource": "${TranscriptionFunctionArn}",
-            "Retry": [
-                {
-                    "ErrorEquals": [
-                        "States.TaskFailed"
-                    ],
-                    "IntervalSeconds": 15,
-                    "MaxAttempts": 2,
-                    "BackoffRate": 1.5
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${PrepareJobFunctionArn}",
+                "Payload": {
+                    "execution_name.$": "$$.Execution.Name",
+                    "input.$": "$"
                 }
-            ],
-            "Next": "Wait For Transcription to Complete"
-        },
-        "Wait For Transcription to Complete": {
-            "Type": "Wait",
-            "Seconds": 120,
-            "Next": "Translate and Create Subtitles"
-          },
-        "Translate and Create Subtitles": {
-            "Type": "Task",
-            "Resource": "${TranslateAndSubtitleFunctionArn}",
+            },
+            "ResultSelector": {
+                "job.$": "$.Payload"
+            },
             "Retry": [
                 {
                     "ErrorEquals": [
-                        "States.TaskFailed"
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
                     ],
                     "IntervalSeconds": 2,
-                    "MaxAttempts": 2,
-                    "BackoffRate": 1
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Record Job"
+        },
+        "Record Job": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::dynamodb:putItem",
+            "Parameters": {
+                "TableName": "${JobsTableName}",
+                "Item": {
+                    "job_id": {
+                        "S.$": "$.job.job_id"
+                    },
+                    "title": {
+                        "S.$": "$.job.title"
+                    },
+                    "source_language": {
+                        "S.$": "$.job.source_language"
+                    },
+                    "target_language": {
+                        "S.$": "$.job.target_language"
+                    },
+                    "target_language_name": {
+                        "S.$": "$.job.target_language_name"
+                    },
+                    "job_status": {
+                        "S": "PROCESSING"
+                    },
+                    "created_at": {
+                        "S.$": "$$.Execution.StartTime"
+                    },
+                    "playback_url": {
+                        "S.$": "$.job.playback_url"
+                    },
+                    "manifest_url": {
+                        "S.$": "$.job.manifest_url"
+                    }
+                }
+            },
+            "ResultPath": null,
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "DynamoDB.ProvisionedThroughputExceededException",
+                        "DynamoDB.RequestLimitExceeded",
+                        "DynamoDB.InternalServerError"
+                    ],
+                    "IntervalSeconds": 2,
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Start Transcription"
+        },
+        "Start Transcription": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:transcribe:startTranscriptionJob",
+            "Parameters": {
+                "TranscriptionJobName.$": "$.job.job_id",
+                "LanguageCode.$": "$.job.source_language",
+                "Media": {
+                    "MediaFileUri.$": "$.job.source_uri"
+                },
+                "OutputBucketName.$": "$.job.bucket",
+                "OutputKey.$": "$.job.transcript_key"
+            },
+            "ResultPath": null,
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Transcribe.LimitExceededException",
+                        "Transcribe.InternalFailureException"
+                    ],
+                    "IntervalSeconds": 10,
+                    "MaxAttempts": 5,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Wait For Transcription"
+        },
+        "Wait For Transcription": {
+            "Type": "Wait",
+            "Seconds": 15,
+            "Next": "Get Transcription Status"
+        },
+        "Get Transcription Status": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:transcribe:getTranscriptionJob",
+            "Parameters": {
+                "TranscriptionJobName.$": "$.job.job_id"
+            },
+            "ResultSelector": {
+                "status.$": "$.TranscriptionJob.TranscriptionJobStatus"
+            },
+            "ResultPath": "$.transcription",
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Transcribe.LimitExceededException",
+                        "Transcribe.InternalFailureException"
+                    ],
+                    "IntervalSeconds": 5,
+                    "MaxAttempts": 5,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Is Transcription Complete?"
+        },
+        "Is Transcription Complete?": {
+            "Type": "Choice",
+            "Choices": [
+                {
+                    "Variable": "$.transcription.status",
+                    "StringEquals": "COMPLETED",
+                    "Next": "Translate And Create Subtitles"
+                },
+                {
+                    "Variable": "$.transcription.status",
+                    "StringEquals": "FAILED",
+                    "Next": "Transcription Failed"
+                }
+            ],
+            "Default": "Wait For Transcription"
+        },
+        "Transcription Failed": {
+            "Type": "Fail",
+            "Error": "TranscriptionFailed",
+            "Cause": "The Amazon Transcribe job failed. The job has the same name as this execution; open it in the Transcribe console for the reason."
+        },
+        "Translate And Create Subtitles": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${TranslateSubtitlesFunctionArn}",
+                "Payload.$": "$"
+            },
+            "ResultPath": null,
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                    ],
+                    "IntervalSeconds": 2,
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
                 }
             ],
             "Next": "Create SSML"
         },
         "Create SSML": {
             "Type": "Task",
-            "Resource": "${SSMLFunctionArn}",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${CreateSsmlFunctionArn}",
+                "Payload.$": "$"
+            },
+            "ResultPath": null,
             "Retry": [
                 {
                     "ErrorEquals": [
-                        "States.TaskFailed"
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
                     ],
                     "IntervalSeconds": 2,
-                    "MaxAttempts": 2,
-                    "BackoffRate": 1
-                }
-            ],
-            "Next": "Create Speech"
-        },
-        "Create Speech": {
-            "Type": "Task",
-            "Resource": "${SSMLToPollyFunctionArn}",
-            "Retry": [
-                {
-                    "ErrorEquals": [
-                        "States.TaskFailed"
-                    ],
-                    "IntervalSeconds": 2,
-                    "MaxAttempts": 2,
+                    "MaxAttempts": 4,
                     "BackoffRate": 2
                 }
             ],
-            "Next": "Wait for Audio Creation to Complete"
+            "Next": "Start Speech Synthesis"
         },
-        "Wait for Audio Creation to Complete": {
+        "Start Speech Synthesis": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${StartSpeechFunctionArn}",
+                "Payload.$": "$"
+            },
+            "ResultSelector": {
+                "task_id.$": "$.Payload.task_id",
+                "audio_uri.$": "$.Payload.audio_uri"
+            },
+            "ResultPath": "$.speech",
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                    ],
+                    "IntervalSeconds": 2,
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Wait For Speech Synthesis"
+        },
+        "Wait For Speech Synthesis": {
             "Type": "Wait",
-            "Seconds": 90,
-            "Next": "Create Media"
-          },
+            "Seconds": 10,
+            "Next": "Get Speech Synthesis Status"
+        },
+        "Get Speech Synthesis Status": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:polly:getSpeechSynthesisTask",
+            "Parameters": {
+                "TaskId.$": "$.speech.task_id"
+            },
+            "ResultSelector": {
+                "status.$": "$.SynthesisTask.TaskStatus"
+            },
+            "ResultPath": "$.speech_status",
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Polly.ServiceFailureException",
+                        "Polly.ThrottlingException"
+                    ],
+                    "IntervalSeconds": 5,
+                    "MaxAttempts": 5,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Is Speech Synthesis Complete?"
+        },
+        "Is Speech Synthesis Complete?": {
+            "Type": "Choice",
+            "Choices": [
+                {
+                    "Variable": "$.speech_status.status",
+                    "StringEquals": "completed",
+                    "Next": "Create Media"
+                },
+                {
+                    "Variable": "$.speech_status.status",
+                    "StringEquals": "failed",
+                    "Next": "Speech Synthesis Failed"
+                }
+            ],
+            "Default": "Wait For Speech Synthesis"
+        },
+        "Speech Synthesis Failed": {
+            "Type": "Fail",
+            "Error": "SpeechSynthesisFailed",
+            "Cause": "The Amazon Polly speech synthesis task failed. The task id is in this execution's state under speech.task_id."
+        },
         "Create Media": {
             "Type": "Task",
-            "Resource": "${MediaConvertFunctionArn}",
+            "Resource": "arn:aws:states:::mediaconvert:createJob.sync",
+            "Parameters": {
+                "Role": "${MediaConvertRoleArn}",
+                "Queue": "${MediaConvertQueueArn}",
+                "Settings": {
+                    "AdAvailOffset": 0,
+                    "Inputs": [
+                        {
+                            "FilterEnable": "AUTO",
+                            "PsiControl": "USE_PSI",
+                            "FilterStrength": 0,
+                            "DeblockFilter": "DISABLED",
+                            "DenoiseFilter": "DISABLED",
+                            "TimecodeSource": "EMBEDDED",
+                            "VideoSelector": {
+                                "ColorSpace": "FOLLOW",
+                                "Rotate": "DEGREE_0",
+                                "AlphaBehavior": "DISCARD"
+                            },
+                            "AudioSelectors": {
+                                "Audio Selector 1": {
+                                    "Offset": 0,
+                                    "DefaultSelection": "DEFAULT",
+                                    "ProgramSelection": 1,
+                                    "SelectorType": "LANGUAGE_CODE",
+                                    "LanguageCode.$": "$.job.target_language_iso3",
+                                    "ExternalAudioFileInput.$": "$.speech.audio_uri"
+                                }
+                            },
+                            "FileInput.$": "$.job.source_uri",
+                            "CaptionSelectors": {
+                                "Captions Selector 1": {
+                                    "SourceSettings": {
+                                        "SourceType": "SRT",
+                                        "FileSourceSettings": {
+                                            "SourceFile.$": "$.job.translated_subtitles_uri"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "OutputGroups": [
+                        {
+                            "Name": "Apple HLS",
+                            "OutputGroupSettings": {
+                                "Type": "HLS_GROUP_SETTINGS",
+                                "HlsGroupSettings": {
+                                    "ManifestDurationFormat": "INTEGER",
+                                    "SegmentLength": 10,
+                                    "TimedMetadataId3Period": 10,
+                                    "CaptionLanguageSetting": "OMIT",
+                                    "TimedMetadataId3Frame": "PRIV",
+                                    "CodecSpecification": "RFC_4281",
+                                    "OutputSelection": "MANIFESTS_AND_SEGMENTS",
+                                    "ProgramDateTimePeriod": 600,
+                                    "MinSegmentLength": 0,
+                                    "MinFinalSegmentLength": 0,
+                                    "DirectoryStructure": "SINGLE_DIRECTORY",
+                                    "ProgramDateTime": "EXCLUDE",
+                                    "SegmentControl": "SEGMENTED_FILES",
+                                    "ManifestCompression": "NONE",
+                                    "ClientCache": "ENABLED",
+                                    "StreamInfResolution": "INCLUDE",
+                                    "Destination.$": "$.job.output_destination"
+                                }
+                            },
+                            "Outputs": [
+                                {
+                                    "VideoDescription": {
+                                        "ScalingBehavior": "DEFAULT",
+                                        "TimecodeInsertion": "DISABLED",
+                                        "AntiAlias": "ENABLED",
+                                        "Sharpness": 50,
+                                        "CodecSettings": {
+                                            "Codec": "H_264",
+                                            "H264Settings": {
+                                                "InterlaceMode": "PROGRESSIVE",
+                                                "NumberReferenceFrames": 3,
+                                                "Syntax": "DEFAULT",
+                                                "Softness": 0,
+                                                "GopClosedCadence": 1,
+                                                "GopSize": 90,
+                                                "Slices": 1,
+                                                "GopBReference": "DISABLED",
+                                                "SlowPal": "DISABLED",
+                                                "SpatialAdaptiveQuantization": "ENABLED",
+                                                "TemporalAdaptiveQuantization": "ENABLED",
+                                                "FlickerAdaptiveQuantization": "DISABLED",
+                                                "EntropyEncoding": "CABAC",
+                                                "FramerateControl": "INITIALIZE_FROM_SOURCE",
+                                                "RateControlMode": "QVBR",
+                                                "CodecProfile": "MAIN",
+                                                "Telecine": "NONE",
+                                                "MinIInterval": 0,
+                                                "AdaptiveQuantization": "HIGH",
+                                                "CodecLevel": "AUTO",
+                                                "FieldEncoding": "PAFF",
+                                                "SceneChangeDetect": "ENABLED",
+                                                "QualityTuningLevel": "SINGLE_PASS",
+                                                "FramerateConversionAlgorithm": "DUPLICATE_DROP",
+                                                "UnregisteredSeiTimecode": "DISABLED",
+                                                "GopSizeUnits": "FRAMES",
+                                                "ParControl": "INITIALIZE_FROM_SOURCE",
+                                                "NumberBFramesBetweenReferenceFrames": 2,
+                                                "RepeatPps": "DISABLED",
+                                                "DynamicSubGop": "STATIC",
+                                                "QvbrSettings": {
+                                                    "QvbrQualityLevel": 9
+                                                },
+                                                "MaxBitrate": 6000000
+                                            }
+                                        },
+                                        "AfdSignaling": "NONE",
+                                        "DropFrameTimecode": "ENABLED",
+                                        "RespondToAfd": "NONE",
+                                        "ColorMetadata": "INSERT",
+                                        "Width": 1920,
+                                        "Height": 1080
+                                    },
+                                    "OutputSettings": {
+                                        "HlsSettings": {
+                                            "AudioGroupId": "program_audio",
+                                            "IFrameOnlyManifest": "EXCLUDE",
+                                            "AudioOnlyContainer": "AUTOMATIC",
+                                            "AudioRenditionSets": "program_audio"
+                                        }
+                                    },
+                                    "ContainerSettings": {
+                                        "Container": "M3U8",
+                                        "M3u8Settings": {
+                                            "AudioFramesPerPes": 4,
+                                            "PcrControl": "PCR_EVERY_PES_PACKET",
+                                            "PmtPid": 480,
+                                            "PrivateMetadataPid": 503,
+                                            "ProgramNumber": 1,
+                                            "PatInterval": 0,
+                                            "PmtInterval": 0,
+                                            "Scte35Source": "NONE",
+                                            "NielsenId3": "NONE",
+                                            "TimedMetadata": "NONE",
+                                            "VideoPid": 481,
+                                            "AudioPids": [
+                                                482,
+                                                483,
+                                                484,
+                                                485,
+                                                486,
+                                                487,
+                                                488,
+                                                489,
+                                                490,
+                                                491,
+                                                492
+                                            ]
+                                        }
+                                    },
+                                    "NameModifier": "_video"
+                                },
+                                {
+                                    "AudioDescriptions": [
+                                        {
+                                            "AudioTypeControl": "FOLLOW_INPUT",
+                                            "CodecSettings": {
+                                                "Codec": "AAC",
+                                                "AacSettings": {
+                                                    "AudioDescriptionBroadcasterMix": "NORMAL",
+                                                    "Bitrate": 96000,
+                                                    "RateControlMode": "CBR",
+                                                    "CodecProfile": "LC",
+                                                    "CodingMode": "CODING_MODE_2_0",
+                                                    "RawFormat": "NONE",
+                                                    "SampleRate": 48000,
+                                                    "Specification": "MPEG4"
+                                                }
+                                            },
+                                            "LanguageCodeControl": "USE_CONFIGURED",
+                                            "AudioSourceName": "Audio Selector 1",
+                                            "StreamName.$": "$.job.audio_stream_name",
+                                            "LanguageCode.$": "$.job.target_language_iso3"
+                                        }
+                                    ],
+                                    "OutputSettings": {
+                                        "HlsSettings": {
+                                            "AudioGroupId": "program_audio",
+                                            "IFrameOnlyManifest": "EXCLUDE",
+                                            "AudioOnlyContainer": "AUTOMATIC",
+                                            "AudioTrackType": "ALTERNATE_AUDIO_AUTO_SELECT_DEFAULT"
+                                        }
+                                    },
+                                    "ContainerSettings": {
+                                        "Container": "M3U8",
+                                        "M3u8Settings": {
+                                            "AudioFramesPerPes": 4,
+                                            "PcrControl": "PCR_EVERY_PES_PACKET",
+                                            "PmtPid": 480,
+                                            "PrivateMetadataPid": 503,
+                                            "ProgramNumber": 1,
+                                            "PatInterval": 0,
+                                            "PmtInterval": 0,
+                                            "Scte35Source": "NONE",
+                                            "NielsenId3": "NONE",
+                                            "TimedMetadata": "NONE",
+                                            "VideoPid": 481,
+                                            "AudioPids": [
+                                                482,
+                                                483,
+                                                484,
+                                                485,
+                                                486,
+                                                487,
+                                                488,
+                                                489,
+                                                490,
+                                                491,
+                                                492
+                                            ]
+                                        }
+                                    },
+                                    "NameModifier.$": "$.job.audio_name_modifier"
+                                },
+                                {
+                                    "NameModifier.$": "$.job.captions_name_modifier",
+                                    "ContainerSettings": {
+                                        "Container": "M3U8",
+                                        "M3u8Settings": {
+                                            "AudioFramesPerPes": 4,
+                                            "PcrControl": "PCR_EVERY_PES_PACKET",
+                                            "PmtPid": 480,
+                                            "PrivateMetadataPid": 503,
+                                            "ProgramNumber": 1,
+                                            "PatInterval": 0,
+                                            "PmtInterval": 0,
+                                            "VideoPid": 481,
+                                            "AudioPids": [
+                                                482,
+                                                483,
+                                                484,
+                                                485,
+                                                486,
+                                                487,
+                                                488,
+                                                489,
+                                                490,
+                                                491,
+                                                492,
+                                                493,
+                                                494,
+                                                495,
+                                                496,
+                                                497,
+                                                498
+                                            ]
+                                        }
+                                    },
+                                    "CaptionDescriptions": [
+                                        {
+                                            "DestinationSettings": {
+                                                "DestinationType": "WEBVTT"
+                                            },
+                                            "CaptionSelectorName": "Captions Selector 1",
+                                            "LanguageCode.$": "$.job.target_language_iso3",
+                                            "LanguageDescription.$": "$.job.target_language_name"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "ResultPath": null,
+            "Next": "Record Completion"
+        },
+        "Record Completion": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::dynamodb:updateItem",
+            "Parameters": {
+                "TableName": "${JobsTableName}",
+                "Key": {
+                    "job_id": {
+                        "S.$": "$.job.job_id"
+                    }
+                },
+                "UpdateExpression": "SET job_status = :status, completed_at = :completed",
+                "ExpressionAttributeValues": {
+                    ":status": {
+                        "S": "COMPLETED"
+                    },
+                    ":completed": {
+                        "S.$": "$$.State.EnteredTime"
+                    }
+                }
+            },
+            "ResultPath": null,
             "Retry": [
                 {
                     "ErrorEquals": [
-                        "States.TaskFailed"
+                        "DynamoDB.ProvisionedThroughputExceededException",
+                        "DynamoDB.RequestLimitExceeded",
+                        "DynamoDB.InternalServerError"
                     ],
                     "IntervalSeconds": 2,
-                    "MaxAttempts": 2,
+                    "MaxAttempts": 4,
                     "BackoffRate": 2
                 }
             ],
-            "Next": "Wait For Media Convert to complete"
+            "Next": "Done"
         },
-        "Wait For Media Convert to complete": {
-            "Type": "Wait",
-            "Seconds": 90,
-            "Next": "Update Web Page"
-          },
-          "Update Web Page": {
-            "Type": "Task",
-            "Resource": "${WebContentUpdaterFunctionArn}",
+        "Done": {
+            "Type": "Pass",
+            "Parameters": {
+                "job_id.$": "$.job.job_id",
+                "source.$": "$.job.source_uri",
+                "target_language.$": "$.job.target_language",
+                "manifest_url.$": "$.job.manifest_url",
+                "playback_url.$": "$.job.playback_url"
+            },
             "End": true
         }
     }

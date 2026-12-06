@@ -1,0 +1,15 @@
+# Publish stage of the pipeline (see pipeline.yaml).
+# Runs after the application stack has been deployed.
+version: 0.2
+phases:
+  build:
+    commands:
+      - OUTPUT_BUCKET=$(aws cloudformation describe-stacks --stack-name "$APP_STACK_NAME" --query "Stacks[0].Outputs[?OutputKey=='OutputBucketName'].OutputValue" --output text)
+      - WEBSITE_URL=$(aws cloudformation describe-stacks --stack-name "$APP_STACK_NAME" --query "Stacks[0].Outputs[?OutputKey=='WebsiteUrl'].OutputValue" --output text)
+      - echo "Publishing web pages to $OUTPUT_BUCKET"
+      - aws s3 cp web/ "s3://$OUTPUT_BUCKET/" --recursive --cache-control max-age=300
+      # Smoke test: the build fails if the site or the API is not answering.
+      - echo "Checking $WEBSITE_URL"
+      - curl --fail --silent --show-error --retry 5 --retry-delay 5 --output /dev/null "$WEBSITE_URL/"
+      - curl --fail --silent --show-error --retry 5 --retry-delay 5 "$WEBSITE_URL/api/config"
+      - curl --fail --silent --show-error --retry 5 --retry-delay 5 --output /dev/null "$WEBSITE_URL/api/videos"

@@ -1,8 +1,27 @@
+# Build stage of the pipeline (see pipeline.yaml).
+# Tests the code, validates the template and produces the two files the
+# Deploy stage needs: the packaged template and its parameter values.
 version: 0.2
 phases:
+  install:
+    runtime-versions:
+      python: 3.13
+    commands:
+      - pip install --quiet pytest boto3
+  pre_build:
+    commands:
+      - python -m pytest
+      - sam validate --lint
   build:
     commands:
-      - echo Build started on `date`
-      - sam build 
-      - sam deploy --no-confirm-changeset
-
+      - sam build
+      # Uploads the function code and state machine definition to S3 and
+      # writes a copy of the template that points at the uploaded files.
+      - sam package --s3-bucket "$ARTIFACT_BUCKET" --s3-prefix packages --output-template-file packaged.yaml
+      # Parameter values for the Deploy stage. The access code comes from
+      # Parameter Store (see the project's environment variables).
+      - python -c "import json, os; json.dump({'Parameters': {'UploadAccessCode': os.environ['UPLOAD_ACCESS_CODE']}}, open('template-config.json', 'w'))"
+artifacts:
+  files:
+    - packaged.yaml
+    - template-config.json

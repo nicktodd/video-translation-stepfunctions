@@ -1,10 +1,15 @@
 version = 0.1
-[default]
-[default.deploy]
-[default.deploy.parameters]
+
+[default.global.parameters]
 stack_name = "video-transcoder"
-s3_bucket = "aws-sam-cli-managed-default-samclisourcebucket-vj4lgkdnzv6t"
-s3_prefix = "video-transcoder"
+
+[default.deploy.parameters]
 region = "us-east-1"
+resolve_s3 = true
+s3_prefix = "video-transcoder"
 confirm_changeset = true
 capabilities = "CAPABILITY_IAM"
+# Uploads from the web page are off until you set an access code. You can
+# also be emailed when a job fails. Pass these on the command line rather
+# than saving the access code in this file:
+#   sam deploy --parameter-overrides UploadAccessCode=choose-a-code NotificationEmail=you@example.com

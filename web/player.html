@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Translated video</title>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+  <style>
+    body { font-family: sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; }
+    video { width: 100%; background: #000; }
+  </style>
+</head>
+
+<body>
+  <p><a href="index.html">&larr; All videos</a></p>
+  <video controls preload="auto" id="video"></video>
+  <p id="message"></p>
+
+  <script>
+    // The video to play comes from the address, e.g.
+    //   player.html?video=<job id>/<video name>
+    // The list on index.html links here for each finished video.
+    const video = document.getElementById('video');
+    const message = document.getElementById('message');
+    const name = new URLSearchParams(window.location.search).get('video');
+
+    if (!name || !/^[\w.\-]+(\/[\w.\-]+)*$/.test(name)) {
+      message.textContent = 'Add ?video=<job id>/<video name> to the address to choose a video.';
+    } else {
+      const manifest = name + '.m3u8';
+      if (window.Hls && Hls.isSupported()) {
+        const hls = new Hls();
+        hls.loadSource(manifest);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.ERROR, function (event, data) {
+          if (data.fatal) {
+            message.textContent = 'Could not load the video: ' + data.details;
+          }
+        });
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        // Safari plays HLS without hls.js.
+        video.src = manifest;
+      } else {
+        message.textContent = 'This browser cannot play HLS video.';
+      }
+    }
+  </script>
+</body>
+
+</html>

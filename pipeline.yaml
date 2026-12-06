@@ -1,0 +1,462 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CI/CD pipeline for the video translation application.
+
+  Source (GitHub) -> Build and test (CodeBuild) -> Deploy (CloudFormation
+  change set, with an optional manual approval; CodeDeploy does a canary
+  release of the web API function) -> Publish web pages and smoke test (CodeBuild).
+
+  Deploy this stack once, by hand. It is separate from the application
+  stack so the pipeline never has to update itself.
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Default: nicktodd/video-translation-stepfunctions
+    Description: The GitHub repository to build, as owner/name.
+  BranchName:
+    Type: String
+    Default: master
+    Description: Pushes to this branch start the pipeline.
+  GitHubConnectionArn:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /video-transcoder/github-connection-arn
+    Description: >-
+      Name of the Parameter Store parameter holding the ARN of an existing,
+      approved CodeConnections connection to GitHub. The connection can be
+      in a different region from this stack.
+  AppStackName:
+    Type: String
+    Default: video-transcoder
+    AllowedPattern: "[a-z][a-z0-9-]*"
+    ConstraintDescription: Lower case letters, numbers and hyphens only.
+    Description: Name of the application stack the pipeline deploys.
+  UploadAccessCodeParameter:
+    Type: String
+    Default: /video-transcoder/upload-access-code
+    AllowedPattern: "/.+"
+    Description: >-
+      Name of the Systems Manager Parameter Store parameter (SecureString)
+      holding the access code for uploads from the web page. Create it before
+      the first pipeline run.
+  RequireApproval:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Pause for a manual approval between creating and executing the change set.
+  ApiDeploymentType:
+    Type: String
+    Default: Canary10Percent5Minutes
+    Description: Passed to the application stack. See ApiDeploymentType in template.yaml.
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Passed to the application stack. Optional email for job failure alerts.
+
+Conditions:
+  ApprovalRequired: !Equals [!Ref RequireApproval, "true"]
+
+Resources:
+  # ---------------------------------------------------------------------
+  # Artifact storage
+  # ---------------------------------------------------------------------
+
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # ---------------------------------------------------------------------
+  # Build and test
+  # ---------------------------------------------------------------------
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AppStackName}-build"
+      Description: Runs the tests, validates the template and packages the application.
+      ServiceRole: !GetAtt BuildRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec.yml
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: ARTIFACT_BUCKET
+            Value: !Ref ArtifactBucket
+          # Read from Parameter Store at build time; never stored in the project.
+          - Name: UPLOAD_ACCESS_CODE
+            Type: PARAMETER_STORE
+            Value: !Ref UploadAccessCodeParameter
+      TimeoutInMinutes: 15
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${BuildLogGroup.Arn}:*"
+              # Reads the source, and "sam package" uploads the code here.
+              - Sid: Artifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+              - Sid: ReadAccessCode
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UploadAccessCodeParameter}"
+
+  # ---------------------------------------------------------------------
+  # Publish web pages and smoke test
+  # ---------------------------------------------------------------------
+
+  PublishProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AppStackName}-publish"
+      Description: Copies the web pages to the output bucket and checks the site responds.
+      ServiceRole: !GetAtt PublishRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec-publish.yml
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: APP_STACK_NAME
+            Value: !Ref AppStackName
+      TimeoutInMinutes: 10
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref PublishLogGroup
+
+  PublishLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  PublishRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Publish
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${PublishLogGroup.Arn}:*"
+              - Sid: ReadSource
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+              - Sid: FindOutputBucket
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+              # CloudFormation names the bucket <stack name>-outputbucket-<random>.
+              - Sid: PublishWebPages
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${AppStackName}-outputbucket-*/*"
+
+  # ---------------------------------------------------------------------
+  # Deployment role
+  # ---------------------------------------------------------------------
+
+  # The role CloudFormation uses to create and change the application's
+  # resources. Limited to the services the application uses; IAM access is
+  # limited to roles belonging to the application stack.
+  CloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DeployApplication
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ApplicationServices
+                Effect: Allow
+                Action:
+                  - apigateway:*
+                  - cloudfront:*
+                  - cloudwatch:*
+                  - codedeploy:*
+                  - dynamodb:*
+                  - events:*
+                  - lambda:*
+                  - logs:*
+                  - s3:*
+                  - sns:*
+                  - states:*
+                Resource: "*"
+              - Sid: SamTransform
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
+              - Sid: ApplicationRolesOnly
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PassRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-*"
+
+  # ---------------------------------------------------------------------
+  # Pipeline
+  # ---------------------------------------------------------------------
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Pipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+              - Sid: ReadRepository
+                Effect: Allow
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+                Resource: !Ref GitHubConnectionArn
+              - Sid: RunBuilds
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource:
+                  - !GetAtt BuildProject.Arn
+                  - !GetAtt PublishProject.Arn
+              - Sid: DeployApplicationStack
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeStacks
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+              - Sid: HandDeploymentRoleToCloudFormation
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub "${AppStackName}-pipeline"
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: "1"
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Ref GitHubRepository
+                BranchName: !Ref BranchName
+                DetectChanges: "true"
+              OutputArtifacts:
+                - Name: SourceOutput
+
+        - Name: Build
+          Actions:
+            - Name: TestAndPackage
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+
+        - Name: Deploy
+          Actions:
+            # 1. Work out what would change, without changing anything.
+            - Name: CreateChangeSet
+              RunOrder: 1
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Ref AppStackName
+                ChangeSetName: pipeline-changeset
+                TemplatePath: BuildOutput::packaged.yaml
+                TemplateConfiguration: BuildOutput::template-config.json
+                Capabilities: CAPABILITY_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !GetAtt CloudFormationRole.Arn
+                ParameterOverrides: !Sub |
+                  {
+                    "ApiDeploymentType": "${ApiDeploymentType}",
+                    "NotificationEmail": "${NotificationEmail}"
+                  }
+              InputArtifacts:
+                - Name: BuildOutput
+            # 2. A person reviews the change set and approves it.
+            - !If
+              - ApprovalRequired
+              - Name: Approve
+                RunOrder: 2
+                ActionTypeId:
+                  Category: Approval
+                  Owner: AWS
+                  Provider: Manual
+                  Version: "1"
+                Configuration:
+                  CustomData: !Sub "Review the change set 'pipeline-changeset' on the ${AppStackName} stack, then approve to deploy."
+              - !Ref AWS::NoValue
+            # 3. Apply it. CodeDeploy shifts the web API to the new version
+            #    gradually; a failure rolls the whole stack update back.
+            - Name: ExecuteChangeSet
+              RunOrder: 3
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Ref AppStackName
+                ChangeSetName: pipeline-changeset
+
+        - Name: Publish
+          Actions:
+            - Name: WebPagesAndSmokeTest
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref PublishProject
+              InputArtifacts:
+                - Name: SourceOutput
+
+Outputs:
+  PipelineUrl:
+    Description: The pipeline in the AWS console.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view?region=${AWS::Region}"
+  CloudFormationRoleArn:
+    Description: The role CloudFormation uses to deploy the application.
+    Value: !GetAtt CloudFormationRole.Arn
