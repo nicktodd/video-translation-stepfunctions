@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review translation</title>
+  <style>
+    :root {
+      --ink: #1c2330; --muted: #5d6778; --line: #dfe3ea; --bg: #f5f6f9;
+      --card: #fff; --accent: #1f5fd1; --ok: #1a7f4b; --bad: #b3261e; --changed: #fff8e1;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); line-height: 1.45; }
+    main { max-width: 1000px; margin: 0 auto; padding: 2rem 1rem 4rem; }
+    h1 { font-size: 1.5rem; margin: .5rem 0 .25rem; }
+    a { color: var(--accent); }
+    .intro { color: var(--muted); margin: 0 0 1.5rem; }
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1.25rem 1.4rem; margin-bottom: 1.5rem; }
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+    th, td { padding: .55rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    tr:last-child td { border-bottom: 0; }
+    td.time { color: var(--muted); font-size: .85rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    td.original { width: 42%; }
+    textarea { width: 100%; font: inherit; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 6px; resize: vertical; min-height: 2.6rem; }
+    textarea.changed { background: var(--changed); border-color: #e0b400; }
+    label { display: block; font-weight: 600; font-size: .9rem; margin-bottom: .3rem; }
+    input[type=password] { font: inherit; width: 100%; max-width: 320px; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; }
+    .actions { display: flex; gap: .75rem; margin-top: 1rem; flex-wrap: wrap; }
+    button { font: inherit; font-weight: 600; border: 0; border-radius: 6px; padding: .6rem 1.3rem; cursor: pointer; color: #fff; background: var(--accent); }
+    button.reject { background: #fff; color: var(--bad); border: 1px solid var(--bad); }
+    button:disabled { opacity: .55; cursor: default; }
+    #message { margin: .9rem 0 0; min-height: 1.4em; }
+    #message.error { color: var(--bad); }
+    #message.success { color: var(--ok); }
+    @media (max-width: 700px) { td.time { display: none; } th.time { display: none; } }
+  </style>
+</head>
+
+<body>
+  <main>
+    <p><a href="index.html">&larr; All videos</a></p>
+    <h1 id="title">Review translation</h1>
+    <p class="intro" id="intro">Loading…</p>
+
+    <section id="lines-section" hidden>
+      <table>
+        <thead>
+          <tr><th class="time">Time</th><th>Original</th><th>Translation</th></tr>
+        </thead>
+        <tbody id="lines"></tbody>
+      </table>
+    </section>
+
+    <section id="decision" hidden>
+      <label for="code">Access code</label>
+      <input type="password" id="code" autocomplete="off">
+      <div class="actions">
+        <button id="approve">Approve and create the dub</button>
+        <button id="reject" class="reject">Reject translation</button>
+      </div>
+      <p id="message" role="status"></p>
+    </section>
+  </main>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const jobId = new URLSearchParams(window.location.search).get('job') || '';
+    const endpoint = '/api/reviews/' + encodeURIComponent(jobId);
+    const fields = new Map();   // segment id -> { textarea, original translation }
+
+    async function api(options) {
+      const response = await fetch(endpoint, options);
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.message || 'Something went wrong (' + response.status + ').');
+      return body;
+    }
+
+    function clock(seconds) {
+      const whole = Math.floor(seconds);
+      return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+    }
+
+    function showMessage(text, kind) {
+      el('message').textContent = text;
+      el('message').className = kind || '';
+    }
+
+    async function load() {
+      const { job, segments } = await api();
+      el('title').textContent = job.title || 'Review translation';
+      const waiting = job.job_status === 'AWAITING_REVIEW';
+      el('intro').textContent = waiting
+        ? 'Check the ' + job.target_language_name + ' translation and correct anything that is wrong. '
+          + 'The dubbed video is created when you approve.'
+        : 'This translation is not waiting for a review, so it is shown for reference only.';
+
+      for (const segment of segments) {
+        const row = el('lines').insertRow();
+        const time = row.insertCell();
+        time.className = 'time';
+        time.textContent = clock(segment.start);
+        const original = row.insertCell();
+        original.className = 'original';
+        original.textContent = segment.original;
+        const textarea = document.createElement('textarea');
+        textarea.value = segment.translated;
+        textarea.rows = Math.max(2, Math.ceil(segment.translated.length / 45));
+        textarea.readOnly = !waiting;
+        textarea.addEventListener('input', () => {
+          textarea.classList.toggle('changed', textarea.value.trim() !== segment.translated);
+        });
+        row.insertCell().append(textarea);
+        fields.set(segment.id, { textarea, translated: segment.translated });
+      }
+      el('lines-section').hidden = false;
+      el('decision').hidden = !waiting;
+    }
+
+    async function decide(action) {
+      const translations = {};
+      for (const [id, field] of fields) {
+        const text = field.textarea.value.trim();
+        if (text !== field.translated) translations[id] = text;
+      }
+      if (action === 'reject' && !confirm('Reject this translation? The job will stop and no dub will be made.')) return;
+      el('approve').disabled = el('reject').disabled = true;
+      showMessage('Sending…');
+      try {
+        const result = await api({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, translations, access_code: el('code').value }),
+        });
+        showMessage(action === 'approve'
+          ? 'Approved' + (result.edited_count ? ' with ' + result.edited_count + ' correction(s)' : '')
+            + '. The dub is being created; it will appear in the list of videos shortly.'
+          : 'Rejected. The job has been stopped.', 'success');
+        for (const field of fields.values()) field.textarea.readOnly = true;
+      } catch (error) {
+        showMessage(error.message, 'error');
+        el('approve').disabled = el('reject').disabled = false;
+      }
+    }
+
+    el('approve').addEventListener('click', () => decide('approve'));
+    el('reject').addEventListener('click', () => decide('reject'));
+    load().catch((error) => { el('intro').textContent = error.message; });
+  </script>
+</body>
+
+</html>

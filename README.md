@@ -3,14 +3,14 @@
 A serverless pipeline that takes a video and produces a version dubbed and subtitled in another language:
 
 1. Transcribes the speech in the video
-2. Translates the text
-3. Creates subtitles in both languages
-4. Generates an AI voice speaking the translation, timed to match the original
+2. Translates it with Claude on Amazon Bedrock, keeping each line short enough to be spoken in the time available
+3. Optionally pauses so a person can check and correct the translation
+4. Generates an AI voice speaking the translation, fitted line by line to the original timing
 5. Packages the video, the new audio track and the subtitles as an HLS stream
 
-There is a simple web page for uploading a video, choosing the language to dub it into, and watching the results.
+There is a simple web page for uploading a video, choosing the language to dub it into, reviewing translations and watching the results.
 
-It uses Amazon S3, EventBridge, Step Functions, Lambda, Transcribe, Translate, Polly, MediaConvert, DynamoDB, API Gateway and CloudFront, and is deployed with AWS SAM. Everything it needs is created by the template; nothing has to be set up by hand first.
+It uses Amazon S3, EventBridge, Step Functions, Lambda, Transcribe, Bedrock, Translate, Polly, MediaConvert, DynamoDB, API Gateway and CloudFront, and is deployed with AWS SAM. Everything it needs is created by the template; nothing has to be set up by hand first.
 
 ## How it works
 
@@ -20,40 +20,67 @@ flowchart TD
     Prepare --> Transcribe[Start Transcription - Transcribe]
     Transcribe --> WaitT{Finished?}
     WaitT -->|not yet| WaitT
-    WaitT -->|yes| Subs[Translate And Create Subtitles - Lambda + Translate]
-    Subs --> Ssml[Create SSML - Lambda]
-    Ssml --> Speech[Start Speech Synthesis - Lambda + Polly]
-    Speech --> WaitP{Finished?}
-    WaitP -->|not yet| WaitP
-    WaitP -->|yes| Media[Create Media - MediaConvert]
+    WaitT -->|yes| Translate[Translate - Lambda + Claude on Bedrock]
+    Translate --> ReviewQ{Review requested?}
+    ReviewQ -->|yes| Review[Wait For Review - paused until a person approves]
+    ReviewQ -->|no| Dub
+    Review --> Dub[Create Dubbed Audio - Lambda + Polly]
+    Dub --> Fit{Any line too long to say in time?}
+    Fit -->|yes| Shorten[Shorten Translations - Lambda + Claude]
+    Shorten --> Dub
+    Fit -->|no| Media[Create Media - MediaConvert]
     Media --> Done[Result with playback link]
-    Done -.-> CDN[CloudFront serves the web page and stream]
-    Page[Web page] -.->|upload link| Upload
-    Page -.->|lists jobs| Jobs[(Jobs table)]
-    Prepare -.->|records job| Jobs
-    Done -.->|marks ready| Jobs
 ```
 
 | Step | What does it | Notes |
 |------|--------------|-------|
-| Prepare Job | [functions/prepare_job](functions/prepare_job/lambda_function.py) | Works out the languages, the Polly voice and where every file goes. Rejects unsupported requests before anything is spent. |
+| Prepare Job | [functions/prepare_job](functions/prepare_job/lambda_function.py) | Works out the languages, the Polly voices to use and where every file goes. Rejects unsupported requests before anything is spent. |
 | Start Transcription | Step Functions calls Transcribe directly | The state machine checks every 15 seconds until the job finishes. |
-| Translate And Create Subtitles | [functions/translate_subtitles](functions/translate_subtitles/lambda_function.py) | Groups the transcript into subtitles and translates each one. Writes `original.srt` and `translated.srt`. |
-| Create SSML | [functions/create_ssml](functions/create_ssml/lambda_function.py) | Turns the translated subtitles into SSML with pauses and maximum durations so the speech lines up with the video. |
-| Start Speech Synthesis | [functions/start_speech](functions/start_speech/lambda_function.py) | Starts the Polly task. The state machine checks every 10 seconds until the audio is ready. |
+| Translate | [functions/translate_subtitles](functions/translate_subtitles/lambda_function.py) | Groups the transcript into segments (one subtitle each) and translates them. |
+| Wait For Review | Step Functions and DynamoDB | Only if a review was requested. The workflow stores a task token on the job and stops. It resumes when someone approves or rejects the translation on the web page. |
+| Create Dubbed Audio | [functions/create_dub](functions/create_dub/lambda_function.py) | Speaks each segment with Polly, measures it and places it at the right moment. Writes the audio track and both subtitle files. |
+| Shorten Translations | [functions/translate_subtitles](functions/translate_subtitles/lambda_function.py) | Rewords the segments that were too long to say in time, then the dub is created again. |
 | Create Media | Step Functions calls MediaConvert directly | Step Functions waits for the job and fails the execution if the job fails. |
 
-The workflow also records each job in a DynamoDB table (when it starts and when it finishes) so the web page can list it.
+The workflow also records each job in a DynamoDB table so the web page can list it.
 
 The workflow definition is in [statemachine/video-transcode.asl.json](statemachine/video-transcode.asl.json).
+
+### Translation
+
+Translation is done by Claude (Claude Opus 5.5 by default) through Amazon Bedrock. Compared with translating one subtitle at a time, it:
+
+- reads whole passages, so sentences split across several subtitles are translated as sentences;
+- is told how many seconds each line has, and prefers a concise wording when the target language runs longer;
+- corrects obvious speech-recognition mistakes when the context makes the intended word clear.
+
+If Claude cannot be used (the model is not enabled in the account, it is unavailable, or it declines the content) the job carries on with Amazon Translate instead, and the execution output says which engine was used. Set `TranslationEngine=translate` to use Amazon Translate always.
+
+### Fitting the speech to the picture
+
+A translation often takes longer to say than the original. For each segment, in order:
+
+1. Polly speaks it at normal speed. If it fits before the next segment starts, that is used.
+2. If it is a little too long, Polly speaks it faster, up to `MaxSpeedPercent` (default 125%).
+3. If that is not enough, the segment goes back to Claude with the measured time and the time available, to be reworded more briefly. This can happen twice.
+4. If it is still too long, it is spoken at the top speed and the next segment starts slightly late instead of overlapping.
+
+The subtitles are written last, so they always show the words that are actually spoken. The execution output reports how many segments were sped up, shortened or started late.
+
+Voices are Polly's generative voices where the language has one, then neural, then standard. The list is at the top of [functions/prepare_job/lambda_function.py](functions/prepare_job/lambda_function.py).
+
+### Reviewing a translation
+
+Tick **Let me check the translation before the dub is made** when uploading (or upload to `input/review/` instead of `input/`). When the translation is ready the video shows as *Needs review* in the list. The review page shows the original and the translation side by side; correct any lines, then approve or reject. A review can wait for up to 7 days.
 
 ### Web page
 
 | Part | Where | Notes |
 |------|-------|-------|
 | Upload form and video list | [web/index.html](web/index.html) | Served from the output bucket through CloudFront. |
+| Review | [web/review.html](web/review.html) | Check and correct a translation, then approve or reject it. |
 | Player | [web/player.html](web/player.html) | Plays one finished video, with the dubbed audio and subtitles. |
-| API | [functions/web_api](functions/web_api/lambda_function.py) | `GET /api/config`, `GET /api/videos`, `POST /api/uploads`. Reached through CloudFront under `/api/`, so the page and the API share one address. |
+| API | [functions/web_api](functions/web_api/lambda_function.py) | Lists jobs, issues upload links and accepts reviews. Reached through CloudFront under `/api/`, so the pages and the API share one address. |
 
 The browser uploads the video straight to S3 using a short-lived upload link from the API. The file is saved under `input/` with the chosen languages in its name, which starts the workflow in the usual way.
 
@@ -62,7 +89,7 @@ The browser uploads the video straight to S3 using a short-lived upload link fro
 | Location | Contents |
 |----------|----------|
 | Media bucket, `input/` | Videos you upload. |
-| Media bucket, `work/<job id>/` | Transcript, subtitles, SSML and audio for one job. Deleted automatically after 7 days (`WorkFileRetentionDays`). |
+| Media bucket, `work/<job id>/` | Transcript, segments, speech clips, audio track and subtitles for one job. Deleted automatically after 7 days (`WorkFileRetentionDays`). |
 | Output bucket, `<job id>/` | The finished HLS stream. Private; served through CloudFront. |
 | Output bucket, root | The web pages. |
 | Jobs table | One item per job: title, languages, status and playback link. |
@@ -71,7 +98,7 @@ The job id is the Step Functions execution name, so the files for any execution 
 
 ## Deploy
 
-You need the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html) and Python 3.13.
+You need the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html) and Python 3.13. For Claude translation, the account also needs access to the model in the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/home#/modelaccess); without it, jobs fall back to Amazon Translate.
 
 ```bash
 sam build
@@ -80,7 +107,10 @@ sam deploy --parameter-overrides UploadAccessCode=<choose a code>
 
 | Parameter | Purpose |
 |-----------|---------|
-| `UploadAccessCode` | The code people must enter on the web page to upload a video. Processing a video costs money, so uploads from the web page are switched off until you set this. The list of videos is visible to anyone with the address. |
+| `UploadAccessCode` | The code people must enter on the web page to upload a video or submit a review. Processing a video costs money, so both are switched off until you set this. The list of videos is visible to anyone with the address. |
+| `TranslationEngine` | `claude` (default) or `translate`. |
+| `TranslationModelId` | The Claude model on Bedrock. Default `anthropic.claude-opus-5-5`. |
+| `MaxSpeedPercent` | Fastest the dubbing voice may speak to fit a line. Default 125. |
 | `MaxUploadMb` | Largest video the web page will accept. Default 500. |
 | `NotificationEmail` | Optional address to email when a job fails. |
 | `WorkFileRetentionDays` | Days to keep intermediate files. Default 7. |
@@ -183,7 +213,7 @@ You can also start an execution yourself and give the languages explicitly:
 }
 ```
 
-The source language can be any [language code Transcribe supports](https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html). The target language must be one of: `de`, `en`, `es`, `fr`, `it`, `ja`, `pt`, `ru`, `tr`, `zh`. To add another, add it to the table at the top of [functions/prepare_job/lambda_function.py](functions/prepare_job/lambda_function.py) with a Polly *standard* voice.
+The source language can be any [language code Transcribe supports](https://docs.aws.amazon.com/transcribe/latest/dg/supported-languages.html). The target language must be one of: `de`, `en`, `es`, `fr`, `it`, `ja`, `pt`, `ru`, `tr`, `zh`. To add another, add it to the table at the top of [functions/prepare_job/lambda_function.py](functions/prepare_job/lambda_function.py) with its Polly voices, and to the list in [functions/web_api/lambda_function.py](functions/web_api/lambda_function.py). Add `"review": true` to pause for a review.
 
 ## Watch the result
 
@@ -197,7 +227,9 @@ Choose the audio track and subtitles from the player controls. The output also c
 
 ## When something goes wrong
 
-- A failed job shows as *Failed* in the list on the web page.
+- A failed job shows as *Failed* in the list on the web page, and a rejected translation as *Rejected*.
+- Long videos: the dub for a whole video is created in one Lambda run of up to 15 minutes, which is enough for roughly an hour of speech. Longer videos would need that step split up.
+- Audio quality: the dubbed voice is 16 kHz, the highest rate Polly offers for the raw audio needed to place each line exactly.
 - A failed, timed out or aborted execution publishes a message to the SNS topic in the stack outputs (`FailureTopicArn`).
 - Open the execution in the Step Functions console to see which step failed and why.
 - The state machine logs errors to CloudWatch Logs, and the state machine and functions are traced with X-Ray.
@@ -209,7 +241,7 @@ pip install pytest boto3
 python -m pytest
 ```
 
-The tests cover the logic that does not need AWS (job preparation, subtitle grouping, SSML generation, the web API's checks) and check the output against the files in [samples/](samples/).
+The tests cover the logic that does not need AWS (job preparation, segment grouping, translation fallback, fitting speech to time slots, building the audio track, the web API and review checks), using stand-ins for the AWS services.
 
 ## More
 

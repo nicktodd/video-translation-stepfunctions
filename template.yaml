@@ -29,6 +29,28 @@ Parameters:
     MinValue: 1
     MaxValue: 5000
     Description: Largest video, in megabytes, that can be uploaded from the web page.
+  TranslationEngine:
+    Type: String
+    Default: claude
+    AllowedValues: [claude, translate]
+    Description: >-
+      claude translates with Claude on Amazon Bedrock, which understands
+      context and keeps lines short enough to dub. translate uses Amazon
+      Translate. If Claude cannot be reached, Amazon Translate is used anyway.
+  TranslationModelId:
+    Type: String
+    Default: anthropic.claude-opus-5-5
+    Description: >-
+      The Claude model on Amazon Bedrock used for translation. Your account
+      needs access to it in the Bedrock console.
+  MaxSpeedPercent:
+    Type: Number
+    Default: 125
+    MinValue: 100
+    MaxValue: 200
+    Description: >-
+      The fastest the dubbing voice may speak to fit a line into its time
+      slot, as a percentage of normal speed.
   ApiDeploymentType:
     Type: String
     Default: Canary10Percent5Minutes
@@ -203,8 +225,7 @@ Resources:
       DefinitionSubstitutions:
         PrepareJobFunctionArn: !GetAtt PrepareJobFunction.Arn
         TranslateSubtitlesFunctionArn: !GetAtt TranslateSubtitlesFunction.Arn
-        CreateSsmlFunctionArn: !GetAtt CreateSsmlFunction.Arn
-        StartSpeechFunctionArn: !GetAtt StartSpeechFunction.Arn
+        CreateDubFunctionArn: !GetAtt CreateDubFunction.Arn
         MediaConvertRoleArn: !GetAtt MediaConvertRole.Arn
         MediaConvertQueueArn: !Sub "arn:${AWS::Partition}:mediaconvert:${AWS::Region}:${AWS::AccountId}:queues/Default"
         JobsTableName: !Ref JobsTable
@@ -236,9 +257,7 @@ Resources:
         - LambdaInvokePolicy:
             FunctionName: !Ref TranslateSubtitlesFunction
         - LambdaInvokePolicy:
-            FunctionName: !Ref CreateSsmlFunction
-        - LambdaInvokePolicy:
-            FunctionName: !Ref StartSpeechFunction
+            FunctionName: !Ref CreateDubFunction
         - Version: "2012-10-17"
           Statement:
             - Sid: Transcribe
@@ -263,10 +282,6 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt JobsTable.Arn
-            - Sid: PollySpeechStatus
-              Effect: Allow
-              Action: polly:GetSpeechSynthesisTask
-              Resource: "*"
             - Sid: MediaConvert
               Effect: Allow
               Action:
@@ -358,10 +373,14 @@ Resources:
   TranslateSubtitlesFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Description: Converts the transcript into original and translated subtitle files.
+      Description: Translates the transcript, and rewords lines that are too long to dub.
       CodeUri: functions/translate_subtitles/
-      # One Translate call per subtitle, so long videos need time.
       Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          TRANSLATION_ENGINE: !Ref TranslationEngine
+          TRANSLATION_MODEL_ID: !Ref TranslationModelId
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -370,15 +389,26 @@ Resources:
                 - s3:GetObject
                 - s3:PutObject
               Resource: !Sub "${MediaBucket.Arn}/work/*"
+            # Claude on Amazon Bedrock (the Messages API endpoint).
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: "*"
+            # Fallback when Claude is switched off or unavailable.
             - Effect: Allow
               Action: translate:TranslateText
               Resource: "*"
 
-  CreateSsmlFunction:
+  CreateDubFunction:
     Type: AWS::Serverless::Function
     Properties:
-      Description: Converts the translated subtitles into SSML for Polly.
-      CodeUri: functions/create_ssml/
+      Description: Speaks each translated line with Polly, fits it to its time slot and builds the audio track.
+      CodeUri: functions/create_dub/
+      # Speaks every line of the video, so needs time and memory for long videos.
+      Timeout: 900
+      MemorySize: 2048
+      Environment:
+        Variables:
+          MAX_SPEED_PERCENT: !Ref MaxSpeedPercent
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -387,24 +417,8 @@ Resources:
                 - s3:GetObject
                 - s3:PutObject
               Resource: !Sub "${MediaBucket.Arn}/work/*"
-
-  StartSpeechFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      Description: Starts the Polly task that creates the dubbed audio.
-      CodeUri: functions/start_speech/
-      Policies:
-        - Version: "2012-10-17"
-          Statement:
-            # PutObject is needed because Polly writes the audio file using
-            # the permissions of whoever started the task.
             - Effect: Allow
-              Action:
-                - s3:GetObject
-                - s3:PutObject
-              Resource: !Sub "${MediaBucket.Arn}/work/*"
-            - Effect: Allow
-              Action: polly:StartSpeechSynthesisTask
+              Action: polly:SynthesizeSpeech
               Resource: "*"
 
   # ---------------------------------------------------------------------
@@ -443,8 +457,24 @@ Resources:
         - Version: "2012-10-17"
           Statement:
             - Effect: Allow
-              Action: dynamodb:Scan
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
               Resource: !GetAtt JobsTable.Arn
+            # Reading and correcting a translation that is waiting for review.
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${MediaBucket.Arn}/work/*/segments.json"
+            # Resuming a paused workflow. These actions are authorised by the
+            # one-time task token, not by a resource ARN.
+            - Effect: Allow
+              Action:
+                - states:SendTaskSuccess
+                - states:SendTaskFailure
+              Resource: "*"
             # Upload links can only do what this function is allowed to do.
             - Effect: Allow
               Action: s3:PutObject
@@ -467,6 +497,18 @@ Resources:
           Properties:
             ApiId: !Ref WebApi
             Path: /api/uploads
+            Method: POST
+        GetReview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebApi
+            Path: /api/reviews/{job_id}
+            Method: GET
+        SubmitReview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebApi
+            Path: /api/reviews/{job_id}
             Method: POST
 
   # Watches only the version that is being rolled out, so a handful of

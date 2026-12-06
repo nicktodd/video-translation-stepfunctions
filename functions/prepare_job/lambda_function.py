@@ -13,7 +13,10 @@ The state machine can be started in two ways:
         "target_language": "es"}
 
    The two language fields are optional if the file name follows the
-   convention above.
+   convention above. Add ``"review": true`` to pause the job so a person can
+   check the translation before it is dubbed.
+
+A video uploaded under ``input/review/`` is also paused for review.
 
 Every S3 location used later in the workflow is decided here, so no other
 step has to parse a file name.
@@ -21,20 +24,31 @@ step has to parse a file name.
 import os
 import re
 
-# Target languages we can dub. The voice must be a Polly *standard* voice,
-# because the SSML max-duration feature used for timing is not available on
-# other engines. iso3 is the ISO 639-2 code MediaConvert expects.
+# Target languages we can dub. For each one, the Polly voices to try in order
+# of preference: generative voices sound the most natural, then neural, then
+# standard. A voice is skipped if the region does not offer it.
+# iso3 is the ISO 639-2 code MediaConvert expects.
 TARGET_LANGUAGES = {
-    "en": {"name": "English", "iso3": "ENG", "voice": "Joanna"},
-    "fr": {"name": "French", "iso3": "FRA", "voice": "Mathieu"},
-    "es": {"name": "Spanish", "iso3": "SPA", "voice": "Miguel"},
-    "ru": {"name": "Russian", "iso3": "RUS", "voice": "Maxim"},
-    "zh": {"name": "Chinese", "iso3": "ZHO", "voice": "Zhiyu"},
-    "ja": {"name": "Japanese", "iso3": "JPN", "voice": "Mizuki"},
-    "pt": {"name": "Portuguese", "iso3": "POR", "voice": "Ricardo"},
-    "de": {"name": "German", "iso3": "DEU", "voice": "Hans"},
-    "it": {"name": "Italian", "iso3": "ITA", "voice": "Giorgio"},
-    "tr": {"name": "Turkish", "iso3": "TUR", "voice": "Filiz"},
+    "en": {"name": "English", "iso3": "ENG",
+           "voices": [("generative", "Matthew"), ("neural", "Matthew"), ("standard", "Matthew")]},
+    "fr": {"name": "French", "iso3": "FRA",
+           "voices": [("generative", "Remi"), ("neural", "Remi"), ("standard", "Mathieu")]},
+    "es": {"name": "Spanish", "iso3": "SPA",
+           "voices": [("generative", "Sergio"), ("neural", "Sergio"), ("standard", "Enrique")]},
+    "de": {"name": "German", "iso3": "DEU",
+           "voices": [("generative", "Daniel"), ("neural", "Daniel"), ("standard", "Hans")]},
+    "it": {"name": "Italian", "iso3": "ITA",
+           "voices": [("generative", "Lorenzo"), ("neural", "Adriano"), ("standard", "Giorgio")]},
+    "pt": {"name": "Portuguese", "iso3": "POR",
+           "voices": [("generative", "Leo"), ("neural", "Thiago"), ("standard", "Ricardo")]},
+    "ja": {"name": "Japanese", "iso3": "JPN",
+           "voices": [("neural", "Takumi"), ("standard", "Takumi")]},
+    "zh": {"name": "Chinese", "iso3": "ZHO",
+           "voices": [("neural", "Zhiyu"), ("standard", "Zhiyu")]},
+    "tr": {"name": "Turkish", "iso3": "TUR",
+           "voices": [("neural", "Burcu"), ("standard", "Filiz")]},
+    "ru": {"name": "Russian", "iso3": "RUS",
+           "voices": [("standard", "Maxim")]},
 }
 
 WORK_PREFIX = "work"
@@ -85,6 +99,12 @@ def build_job(execution_name, job_input, media_bucket, output_bucket, cdn_domain
         )
     target = TARGET_LANGUAGES[target_code]
 
+    # Pause for a person to check the translation? Asked for explicitly, or
+    # by uploading the video under input/review/.
+    review = job_input.get("review")
+    if review is None:
+        review = key.split("/")[1:2] == ["review"]
+
     # Used as the Transcribe job name and as the folder for this job's files.
     job_id = re.sub(r"[^0-9a-zA-Z._-]", "-", execution_name)[:200]
     work = f"{WORK_PREFIX}/{job_id}"
@@ -102,13 +122,16 @@ def build_job(execution_name, job_input, media_bucket, output_bucket, cdn_domain
         "target_language": target_code,
         "target_language_name": target["name"],
         "target_language_iso3": target["iso3"],
-        "voice_id": target["voice"],
+        "voices": [{"engine": engine, "voice_id": voice} for engine, voice in target["voices"]],
+        "review": bool(review),
         "transcript_key": f"{work}/transcript.json",
+        "segments_key": f"{work}/segments.json",
         "original_subtitles_key": f"{work}/original.srt",
         "translated_subtitles_key": f"{work}/translated.srt",
         "translated_subtitles_uri": f"s3://{media_bucket}/{work}/translated.srt",
-        "ssml_key": f"{work}/translated.ssml",
-        "audio_key_prefix": f"{work}/audio",
+        "audio_key": f"{work}/audio.wav",
+        "audio_uri": f"s3://{media_bucket}/{work}/audio.wav",
+        "audio_cache_prefix": f"{work}/speech/",
         "audio_stream_name": f"{target['name']} Polly",
         "audio_name_modifier": f"_audio_{iso3_lower}",
         "captions_name_modifier": f"_captions_{iso3_lower}",

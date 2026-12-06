@@ -13,3 +13,4 @@ phases:
       - curl --fail --silent --show-error --retry 5 --retry-delay 5 --output /dev/null "$WEBSITE_URL/"
       - curl --fail --silent --show-error --retry 5 --retry-delay 5 "$WEBSITE_URL/api/config"
       - curl --fail --silent --show-error --retry 5 --retry-delay 5 --output /dev/null "$WEBSITE_URL/api/videos"
+      - curl --fail --silent --show-error --retry 5 --retry-delay 5 --output /dev/null "$WEBSITE_URL/review.html"

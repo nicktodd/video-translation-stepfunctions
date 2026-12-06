@@ -1,7 +1,7 @@
 {
-    "Comment": "Transcribes a video, translates it, creates a dubbed audio track and subtitles, and packages the result as HLS.",
+    "Comment": "Transcribes a video, translates it with an optional human review, creates a dubbed audio track and subtitles, and packages the result as HLS.",
     "StartAt": "Prepare Job",
-    "TimeoutSeconds": 14400,
+    "TimeoutSeconds": 691200,
     "States": {
         "Prepare Job": {
             "Type": "Task",
@@ -14,7 +14,10 @@
                 }
             },
             "ResultSelector": {
-                "job.$": "$.Payload"
+                "job.$": "$.Payload",
+                "dub": {
+                    "attempt": 0
+                }
             },
             "Retry": [
                 {
@@ -141,7 +144,7 @@
                 {
                     "Variable": "$.transcription.status",
                     "StringEquals": "COMPLETED",
-                    "Next": "Translate And Create Subtitles"
+                    "Next": "Translate"
                 },
                 {
                     "Variable": "$.transcription.status",
@@ -156,14 +159,16 @@
             "Error": "TranscriptionFailed",
             "Cause": "The Amazon Transcribe job failed. The job has the same name as this execution; open it in the Transcribe console for the reason."
         },
-        "Translate And Create Subtitles": {
+        "Translate": {
             "Type": "Task",
             "Resource": "arn:aws:states:::lambda:invoke",
             "Parameters": {
                 "FunctionName": "${TranslateSubtitlesFunctionArn}",
-                "Payload.$": "$"
+                "Payload": {
+                    "job.$": "$.job"
+                }
             },
-            "ResultPath": null,
+            "ResultPath": "$.translation",
             "Retry": [
                 {
                     "ErrorEquals": [
@@ -177,106 +182,121 @@
                     "BackoffRate": 2
                 }
             ],
-            "Next": "Create SSML"
-        },
-        "Create SSML": {
-            "Type": "Task",
-            "Resource": "arn:aws:states:::lambda:invoke",
-            "Parameters": {
-                "FunctionName": "${CreateSsmlFunctionArn}",
-                "Payload.$": "$"
-            },
-            "ResultPath": null,
-            "Retry": [
-                {
-                    "ErrorEquals": [
-                        "Lambda.ServiceException",
-                        "Lambda.AWSLambdaException",
-                        "Lambda.SdkClientException",
-                        "Lambda.TooManyRequestsException"
-                    ],
-                    "IntervalSeconds": 2,
-                    "MaxAttempts": 4,
-                    "BackoffRate": 2
-                }
-            ],
-            "Next": "Start Speech Synthesis"
-        },
-        "Start Speech Synthesis": {
-            "Type": "Task",
-            "Resource": "arn:aws:states:::lambda:invoke",
-            "Parameters": {
-                "FunctionName": "${StartSpeechFunctionArn}",
-                "Payload.$": "$"
-            },
+            "Next": "Review Requested?",
             "ResultSelector": {
-                "task_id.$": "$.Payload.task_id",
-                "audio_uri.$": "$.Payload.audio_uri"
-            },
-            "ResultPath": "$.speech",
-            "Retry": [
-                {
-                    "ErrorEquals": [
-                        "Lambda.ServiceException",
-                        "Lambda.AWSLambdaException",
-                        "Lambda.SdkClientException",
-                        "Lambda.TooManyRequestsException"
-                    ],
-                    "IntervalSeconds": 2,
-                    "MaxAttempts": 4,
-                    "BackoffRate": 2
-                }
-            ],
-            "Next": "Wait For Speech Synthesis"
+                "segment_count.$": "$.Payload.segment_count",
+                "translation_engine.$": "$.Payload.translation_engine"
+            }
         },
-        "Wait For Speech Synthesis": {
-            "Type": "Wait",
-            "Seconds": 10,
-            "Next": "Get Speech Synthesis Status"
-        },
-        "Get Speech Synthesis Status": {
-            "Type": "Task",
-            "Resource": "arn:aws:states:::aws-sdk:polly:getSpeechSynthesisTask",
-            "Parameters": {
-                "TaskId.$": "$.speech.task_id"
-            },
-            "ResultSelector": {
-                "status.$": "$.SynthesisTask.TaskStatus"
-            },
-            "ResultPath": "$.speech_status",
-            "Retry": [
-                {
-                    "ErrorEquals": [
-                        "Polly.ServiceFailureException",
-                        "Polly.ThrottlingException"
-                    ],
-                    "IntervalSeconds": 5,
-                    "MaxAttempts": 5,
-                    "BackoffRate": 2
-                }
-            ],
-            "Next": "Is Speech Synthesis Complete?"
-        },
-        "Is Speech Synthesis Complete?": {
+        "Review Requested?": {
             "Type": "Choice",
             "Choices": [
                 {
-                    "Variable": "$.speech_status.status",
-                    "StringEquals": "completed",
-                    "Next": "Create Media"
-                },
-                {
-                    "Variable": "$.speech_status.status",
-                    "StringEquals": "failed",
-                    "Next": "Speech Synthesis Failed"
+                    "Variable": "$.job.review",
+                    "BooleanEquals": true,
+                    "Next": "Wait For Review"
                 }
             ],
-            "Default": "Wait For Speech Synthesis"
+            "Default": "Create Dubbed Audio"
         },
-        "Speech Synthesis Failed": {
-            "Type": "Fail",
-            "Error": "SpeechSynthesisFailed",
-            "Cause": "The Amazon Polly speech synthesis task failed. The task id is in this execution's state under speech.task_id."
+        "Wait For Review": {
+            "Type": "Task",
+            "Comment": "Stores a task token on the job and pauses. The web API resumes the workflow with that token when someone approves or rejects the translation.",
+            "Resource": "arn:aws:states:::aws-sdk:dynamodb:updateItem.waitForTaskToken",
+            "Parameters": {
+                "TableName": "${JobsTableName}",
+                "Key": {
+                    "job_id": {
+                        "S.$": "$.job.job_id"
+                    }
+                },
+                "UpdateExpression": "SET job_status = :status, review_token = :token",
+                "ExpressionAttributeValues": {
+                    ":status": {
+                        "S": "AWAITING_REVIEW"
+                    },
+                    ":token": {
+                        "S.$": "$$.Task.Token"
+                    }
+                }
+            },
+            "TimeoutSeconds": 604800,
+            "ResultPath": "$.review",
+            "Next": "Create Dubbed Audio"
+        },
+        "Create Dubbed Audio": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${CreateDubFunctionArn}",
+                "Payload": {
+                    "job.$": "$.job",
+                    "dub.$": "$.dub"
+                }
+            },
+            "ResultPath": "$.dub",
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                    ],
+                    "IntervalSeconds": 2,
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Does Any Speech Need Shortening?",
+            "ResultSelector": {
+                "attempt.$": "$.Payload.attempt",
+                "needs_shortening.$": "$.Payload.needs_shortening",
+                "voice_id.$": "$.Payload.voice_id",
+                "engine.$": "$.Payload.engine",
+                "segment_count.$": "$.Payload.segment_count",
+                "sped_up_count.$": "$.Payload.sped_up_count",
+                "shortened_count.$": "$.Payload.shortened_count",
+                "too_long_count.$": "$.Payload.too_long_count",
+                "late_count.$": "$.Payload.late_count"
+            }
+        },
+        "Does Any Speech Need Shortening?": {
+            "Type": "Choice",
+            "Choices": [
+                {
+                    "Variable": "$.dub.needs_shortening",
+                    "BooleanEquals": true,
+                    "Next": "Shorten Translations"
+                }
+            ],
+            "Default": "Create Media"
+        },
+        "Shorten Translations": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+                "FunctionName": "${TranslateSubtitlesFunctionArn}",
+                "Payload": {
+                    "mode": "shorten",
+                    "job.$": "$.job"
+                }
+            },
+            "ResultPath": null,
+            "Retry": [
+                {
+                    "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                    ],
+                    "IntervalSeconds": 2,
+                    "MaxAttempts": 4,
+                    "BackoffRate": 2
+                }
+            ],
+            "Next": "Create Dubbed Audio"
         },
         "Create Media": {
             "Type": "Task",
@@ -306,7 +326,7 @@
                                     "ProgramSelection": 1,
                                     "SelectorType": "LANGUAGE_CODE",
                                     "LanguageCode.$": "$.job.target_language_iso3",
-                                    "ExternalAudioFileInput.$": "$.speech.audio_uri"
+                                    "ExternalAudioFileInput.$": "$.job.audio_uri"
                                 }
                             },
                             "FileInput.$": "$.job.source_uri",
@@ -596,7 +616,14 @@
                 "source.$": "$.job.source_uri",
                 "target_language.$": "$.job.target_language",
                 "manifest_url.$": "$.job.manifest_url",
-                "playback_url.$": "$.job.playback_url"
+                "playback_url.$": "$.job.playback_url",
+                "voice.$": "$.dub.voice_id",
+                "voice_engine.$": "$.dub.engine",
+                "translation_engine.$": "$.translation.translation_engine",
+                "segments.$": "$.dub.segment_count",
+                "segments_sped_up.$": "$.dub.sped_up_count",
+                "segments_shortened.$": "$.dub.shortened_count",
+                "segments_starting_late.$": "$.dub.late_count"
             },
             "End": true
         }

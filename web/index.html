@@ -22,6 +22,7 @@
     .field { margin-bottom: 1rem; }
     input, select, button { font: inherit; }
     input[type=file], input[type=password], select { width: 100%; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+    label.check { font-weight: 400; display: flex; gap: .5rem; align-items: center; }
     .hint { color: var(--muted); font-size: .85rem; margin-top: .3rem; }
     button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: .6rem 1.3rem; font-weight: 600; cursor: pointer; }
     button:disabled { opacity: .55; cursor: default; }
@@ -70,6 +71,9 @@
             <label for="target">Dub it into</label>
             <select id="target" required></select>
           </div>
+        </div>
+        <div class="field">
+          <label class="check"><input type="checkbox" id="review"> Let me check the translation before the dub is made</label>
         </div>
         <div class="field">
           <label for="code">Access code</label>
@@ -138,6 +142,8 @@
     const STATUS = {
       COMPLETED: ['Ready', 'done'],
       PROCESSING: ['Processing…', 'working'],
+      AWAITING_REVIEW: ['Needs review', 'working'],
+      REJECTED: ['Rejected', 'failed'],
       FAILED: ['Failed', 'failed'],
       TIMED_OUT: ['Timed out', 'failed'],
       ABORTED: ['Cancelled', 'failed'],
@@ -167,6 +173,12 @@
           // Keep the visitor on this site whatever address was stored.
           link.href = 'player.html' + new URL(video.playback_url).search;
           action.append(link);
+        } else if (video.job_status === 'AWAITING_REVIEW') {
+          const link = document.createElement('a');
+          link.className = 'watch';
+          link.textContent = 'Review';
+          link.href = 'review.html?job=' + encodeURIComponent(video.job_id);
+          action.append(link);
         }
       }
       el('videos').hidden = videos.length === 0;
@@ -181,7 +193,7 @@
       try {
         const { videos } = await api('/api/videos');
         renderVideos(videos);
-        working = videos.some((video) => video.job_status === 'PROCESSING');
+        working = videos.some((video) => ['PROCESSING', 'AWAITING_REVIEW'].includes(video.job_status));
       } catch (error) {
         el('empty').hidden = false;
         el('empty').textContent = 'Could not load the list: ' + error.message;
@@ -228,11 +240,14 @@
             file_name: file.name,
             source_language: el('source').value,
             target_language: el('target').value,
+            review: el('review').checked,
             access_code: el('code').value,
           }),
         });
         await uploadToS3(upload, file);
-        showMessage('Uploaded. Translation has started and usually takes a few minutes; the video will appear in the list below.', 'success');
+        showMessage(el('review').checked
+          ? 'Uploaded. When the translation is ready the video will show "Needs review" in the list below.'
+          : 'Uploaded. Translation has started and usually takes a few minutes; the video will appear in the list below.', 'success');
         el('file').value = '';
         refreshUntil = Date.now() + 2 * 60 * 1000;
         timer = setTimeout(loadVideos, 4000);

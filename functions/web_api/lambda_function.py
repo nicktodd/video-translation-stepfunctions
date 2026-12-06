@@ -4,6 +4,10 @@ GET  /api/config   - languages to offer and whether uploads are switched on
 GET  /api/videos   - the list of translation jobs, newest first
 POST /api/uploads  - returns a one-time link the browser uses to upload a
                      video straight to S3. The upload itself starts the job.
+GET  /api/reviews/{job_id}  - the original and translated text of a job
+                              that is waiting for someone to check it
+POST /api/reviews/{job_id}  - approve (with any corrections) or reject the
+                              translation, which lets the workflow carry on
 
 record_failure is a second entry point, called by EventBridge when a
 workflow execution fails, so the list shows the failure.
@@ -59,6 +63,8 @@ CONTENT_TYPES = {"mp4": "video/mp4", "webm": "video/webm"}
 
 UPLOAD_LINK_SECONDS = 900
 MAX_VIDEOS_LISTED = 50
+MAX_TRANSLATION_LENGTH = 2000
+JOB_ID_PATTERN = re.compile(r"^[0-9A-Za-z._-]{1,200}$")
 
 _resources = {}
 
@@ -88,6 +94,22 @@ def _table():
     return _resources["table"]
 
 
+def _stepfunctions():
+    if "stepfunctions" not in _resources:
+        _resources["stepfunctions"] = boto3.client("stepfunctions")
+    return _resources["stepfunctions"]
+
+
+def _check_access_code(request):
+    """Uploading and reviewing change things and cost money, so need the code."""
+    expected = os.environ.get("UPLOAD_ACCESS_CODE", "")
+    if not expected:
+        raise BadRequest("Uploads and reviews are switched off for this site.", 403)
+    supplied = str(request.get("access_code", ""))
+    if not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise BadRequest("The access code is not correct.", 403)
+
+
 def _uploads_enabled():
     return bool(os.environ.get("UPLOAD_ACCESS_CODE"))
 
@@ -112,17 +134,15 @@ def list_videos():
         if "LastEvaluatedKey" not in page:
             break
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    for item in items:
+        # The token lets its holder resume the workflow; never send it out.
+        item.pop("review_token", None)
     items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
     return {"videos": items[:MAX_VIDEOS_LISTED]}
 
 
 def create_upload(request):
-    expected = os.environ.get("UPLOAD_ACCESS_CODE", "")
-    if not expected:
-        raise BadRequest("Uploads are switched off for this site.", 403)
-    supplied = str(request.get("access_code", ""))
-    if not hmac.compare_digest(supplied.encode(), expected.encode()):
-        raise BadRequest("The access code is not correct.", 403)
+    _check_access_code(request)
 
     source = request.get("source_language")
     target = request.get("target_language")
@@ -140,7 +160,9 @@ def create_upload(request):
     # The workflow reads the languages from the file name, so build a safe
     # name of the form <name>__<source>__<target>.<ext>
     safe_stem = re.sub(r"[^A-Za-z0-9-]+", "-", stem).strip("-")[:60] or "video"
-    key = f"input/{uuid.uuid4().hex[:12]}/{safe_stem}__{source}__{target}.{extension}"
+    # Videos under input/review/ pause for a person to check the translation.
+    folder = "input/review" if request.get("review") else "input"
+    key = f"{folder}/{uuid.uuid4().hex[:12]}/{safe_stem}__{source}__{target}.{extension}"
     content_type = CONTENT_TYPES[extension]
     max_bytes = int(os.environ.get("MAX_UPLOAD_MB", "500")) * 1024 * 1024
 
@@ -155,6 +177,104 @@ def create_upload(request):
         ExpiresIn=UPLOAD_LINK_SECONDS,
     )
     return {"url": post["url"], "fields": post["fields"], "key": key}
+
+
+def _segments_key(job_id):
+    return f"work/{job_id}/segments.json"
+
+
+def _read_segments(job_id):
+    s3 = _s3()
+    try:
+        body = s3.get_object(Bucket=os.environ["MEDIA_BUCKET"], Key=_segments_key(job_id))["Body"].read()
+    except s3.exceptions.ClientError:
+        raise BadRequest("That job has no translation to review.", 404)
+    return json.loads(body)
+
+
+def get_review(job_id):
+    job = _table().get_item(Key={"job_id": job_id}).get("Item")
+    if not job:
+        raise BadRequest("That job does not exist.", 404)
+    data = _read_segments(job_id)
+    return {
+        "job": {
+            "job_id": job_id,
+            "title": job.get("title"),
+            "source_language": job.get("source_language"),
+            "target_language_name": job.get("target_language_name"),
+            "job_status": job.get("job_status"),
+        },
+        "segments": [
+            {key: segment.get(key) for key in ("id", "start", "end", "original", "translated")}
+            for segment in data["segments"]
+        ],
+    }
+
+
+def submit_review(job_id, request):
+    _check_access_code(request)
+    action = request.get("action")
+    if action not in ("approve", "reject"):
+        raise BadRequest("Choose approve or reject.")
+
+    edited = 0
+    if action == "approve":
+        corrections = request.get("translations") or {}
+        if not isinstance(corrections, dict):
+            raise BadRequest("The corrections were not in the expected form.")
+        data = _read_segments(job_id)
+        for segment in data["segments"]:
+            text = corrections.get(str(segment["id"]))
+            if text is None:
+                continue
+            text = str(text).strip()
+            if len(text) > MAX_TRANSLATION_LENGTH:
+                raise BadRequest(f"Line {segment['id']} is too long.")
+            if text != segment["translated"]:
+                segment["translated"] = text
+                segment["reviewed"] = True
+                edited += 1
+        if edited:
+            _s3().put_object(
+                Bucket=os.environ["MEDIA_BUCKET"],
+                Key=_segments_key(job_id),
+                Body=json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"),
+                ContentType="application/json; charset=utf-8",
+            )
+
+    # Taking the token off the job is what stops a review being sent twice.
+    table = _table()
+    try:
+        previous = table.update_item(
+            Key={"job_id": job_id},
+            UpdateExpression="SET job_status = :status REMOVE review_token",
+            ConditionExpression="attribute_exists(review_token)",
+            ExpressionAttributeValues={":status": "PROCESSING" if action == "approve" else "REJECTED"},
+            ReturnValues="ALL_OLD",
+        )["Attributes"]
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        raise BadRequest("That job is not waiting for a review.", 409)
+
+    if action == "approve":
+        _stepfunctions().send_task_success(
+            taskToken=previous["review_token"],
+            output=json.dumps({"decision": "approved", "edited_count": edited}),
+        )
+    else:
+        _stepfunctions().send_task_failure(
+            taskToken=previous["review_token"],
+            error="TranslationRejected",
+            cause="The translation was rejected by the reviewer.",
+        )
+    return {"decision": action, "edited_count": edited}
+
+
+def _job_id(event):
+    job_id = (event.get("pathParameters") or {}).get("job_id", "")
+    if not JOB_ID_PATTERN.match(job_id):
+        raise BadRequest("That job does not exist.", 404)
+    return job_id
 
 
 def _response(status, body):
@@ -187,6 +307,10 @@ def lambda_handler(event, context):
             return _response(200, list_videos())
         if route == "POST /api/uploads":
             return _response(200, create_upload(_json_body(event)))
+        if route == "GET /api/reviews/{job_id}":
+            return _response(200, get_review(_job_id(event)))
+        if route == "POST /api/reviews/{job_id}":
+            return _response(200, submit_review(_job_id(event), _json_body(event)))
         return _response(404, {"message": "Not found."})
     except BadRequest as error:
         return _response(error.status, {"message": str(error)})
@@ -201,11 +325,12 @@ def record_failure(event, context):
     try:
         table.update_item(
             Key={"job_id": job_id},
-            UpdateExpression="SET job_status = :status",
-            ConditionExpression="attribute_exists(job_id)",
-            ExpressionAttributeValues={":status": detail["status"]},
+            UpdateExpression="SET job_status = :status REMOVE review_token",
+            # Leave a job the reviewer rejected showing as rejected.
+            ConditionExpression="attribute_exists(job_id) AND job_status <> :rejected",
+            ExpressionAttributeValues={":status": detail["status"], ":rejected": "REJECTED"},
         )
         print(f"Marked job {job_id} as {detail['status']}")
     except table.meta.client.exceptions.ConditionalCheckFailedException:
-        # The job failed before it was recorded (e.g. an unsupported language).
-        print(f"Job {job_id} was never recorded; nothing to update")
+        # Never recorded (e.g. an unsupported language), or already marked rejected.
+        print(f"Job {job_id} not updated")
