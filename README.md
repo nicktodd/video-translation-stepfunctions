@@ -98,7 +98,7 @@ The job id is the Step Functions execution name, so the files for any execution 
 
 ## Deploy
 
-You need the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html) and Python 3.13. For Claude translation, the account also needs access to the model in the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/home#/modelaccess); without it, jobs fall back to Amazon Translate.
+You need the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), Python 3.13 and AWS credentials for the account you are deploying to. For Claude translation, the account also needs access to the model in the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/home#/modelaccess); without it, jobs fall back to Amazon Translate.
 
 ```bash
 sam build
@@ -121,7 +121,9 @@ Then publish the web pages to the output bucket (the bucket name is in the stack
 aws s3 cp web/ s3://<OutputBucketName>/ --recursive --cache-control max-age=300
 ```
 
-The address of the web page is in the stack outputs as `WebsiteUrl`.
+The address of the web page is in the stack outputs as `WebsiteUrl`. The first deployment takes several minutes, most of it creating the CloudFront distribution.
+
+[samconfig.toml](samconfig.toml) holds the stack name (`video-transcoder`) and region (`us-east-1`). Pass `UploadAccessCode` on every deploy; leaving it out switches uploads off again.
 
 That is all you need to run the application. To have it built and deployed automatically on every push, set up the pipeline below.
 
@@ -166,13 +168,16 @@ Do this once. The pipeline is its own stack, separate from the application.
    aws ssm put-parameter --name /video-transcoder/upload-access-code --type SecureString --value "<choose a code>"
    ```
 
+   In Git Bash on Windows, put `MSYS_NO_PATHCONV=1` in front of these commands; otherwise the shell rewrites the parameter name as a file path and the command fails.
+
 3. Create the pipeline:
 
    ```bash
-   aws cloudformation deploy --stack-name video-transcoder-pipeline --template-file pipeline.yaml        --capabilities CAPABILITY_IAM --parameter-overrides BranchName=master
+   aws cloudformation deploy --stack-name video-transcoder-pipeline --template-file pipeline.yaml \
+       --capabilities CAPABILITY_IAM --parameter-overrides BranchName=master
    ```
 
-4. Push to the branch, or choose **Release change** on the pipeline (`PipelineUrl` in the stack outputs).
+4. Push to the branch, or choose **Release change** on the pipeline (`PipelineUrl` in the stack outputs). Each run stops at the **Approve** step until someone approves it in the console.
 
 | Parameter | Purpose |
 |-----------|---------|
@@ -192,6 +197,10 @@ The pipeline deploys with its own IAM role, limited to the services the applicat
 ### From the web page
 
 Open `WebsiteUrl`, choose a video (MP4 or WebM), the language spoken in it and the language to dub it into, enter the access code and select **Upload and translate**. The video appears in the list as *Processing* and changes to *Ready* with a **Watch** link when it is finished. The list refreshes by itself.
+
+To check the translation first, tick the review box; see [Reviewing a translation](#reviewing-a-translation).
+
+There is a short video to try it with in [samples/](samples/).
 
 ### From the command line
 
@@ -228,11 +237,17 @@ Choose the audio track and subtitles from the player controls. The output also c
 ## When something goes wrong
 
 - A failed job shows as *Failed* in the list on the web page, and a rejected translation as *Rejected*.
-- Long videos: the dub for a whole video is created in one Lambda run of up to 15 minutes, which is enough for roughly an hour of speech. Longer videos would need that step split up.
-- Audio quality: the dubbed voice is 16 kHz, the highest rate Polly offers for the raw audio needed to place each line exactly.
 - A failed, timed out or aborted execution publishes a message to the SNS topic in the stack outputs (`FailureTopicArn`).
 - Open the execution in the Step Functions console to see which step failed and why.
 - The state machine logs errors to CloudWatch Logs, and the state machine and functions are traced with X-Ray.
+
+## Limitations
+
+- **Long videos.** The dub for a whole video is created in one Lambda run of up to 15 minutes, which is enough for roughly an hour of speech. Longer videos would need that step split up.
+- **Audio quality.** The dubbed voice is 16 kHz, the highest rate Polly offers for the raw audio needed to place each line exactly.
+- **One voice.** Every speaker in the video is dubbed with the same voice, and the original soundtrack is not mixed under the dub.
+- **Access.** The access code is one shared secret, not user accounts, and the list of videos is public to anyone with the address.
+- **File types.** MP4 and WebM only, because those are what Amazon Transcribe reads.
 
 ## Tests
 
@@ -243,6 +258,16 @@ python -m pytest
 
 The tests cover the logic that does not need AWS (job preparation, segment grouping, translation fallback, fitting speech to time slots, building the audio track, the web API and review checks), using stand-ins for the AWS services.
 
-## More
+## What is in the repository
 
-[c4-diagrams.md](c4-diagrams.md) has context, container and component diagrams.
+| Path | Contents |
+|------|----------|
+| [template.yaml](template.yaml) | The application: buckets, CloudFront, API, state machine, functions, alerts. |
+| [statemachine/](statemachine/) | The Step Functions workflow definition. |
+| [functions/](functions/) | The Lambda functions, one folder each. |
+| [web/](web/) | The web pages. |
+| [tests/](tests/) | Unit tests and the transcript they use. |
+| [pipeline.yaml](pipeline.yaml), [buildspec.yml](buildspec.yml), [buildspec-publish.yml](buildspec-publish.yml) | The CI/CD pipeline and its build steps. |
+| [samconfig.toml](samconfig.toml) | Default settings for `sam deploy`. |
+| [samples/](samples/) | A short video to try. |
+| [c4-diagrams.md](c4-diagrams.md) | Context, container and component diagrams. |

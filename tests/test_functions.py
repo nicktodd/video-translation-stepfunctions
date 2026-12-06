@@ -105,9 +105,10 @@ def test_segments_split_on_sentences_and_pauses():
     ]
 
 
-def test_segments_match_the_original_sample():
-    sample = ROOT / "samples" / "2012311511nickspeaking__en-GB__es.json"
-    expected = (ROOT / "samples" / "2012311511nickspeaking__en-GB__es_original.srt").read_text(encoding="utf-8")
+def test_segments_from_a_real_transcript():
+    # A real Amazon Transcribe result, and the subtitles expected from it.
+    sample = ROOT / "tests" / "fixtures" / "transcript.json"
+    expected = (ROOT / "tests" / "fixtures" / "original.srt").read_text(encoding="utf-8")
     built = translate_subtitles.build_segments(json.loads(sample.read_text(encoding="utf-8")))
     segments = [{"start": start, "end": end, "original": text} for text, start, end in built]
     assert create_dub.to_srt(segments, "original").split() == expected.split()
