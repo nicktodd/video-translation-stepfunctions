@@ -16,7 +16,7 @@ Parameters:
     Description: The GitHub repository to build, as owner/name.
   BranchName:
     Type: String
-    Default: master
+    Default: main
     Description: Pushes to this branch start the pipeline.
   GitHubConnectionArn:
     Type: AWS::SSM::Parameter::Value<String>

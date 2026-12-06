@@ -176,7 +176,7 @@ Do this once. The pipeline is its own stack, separate from the application.
 
    ```bash
    aws cloudformation deploy --stack-name video-transcoder-pipeline --template-file pipeline.yaml \
-       --capabilities CAPABILITY_IAM --parameter-overrides BranchName=master
+       --capabilities CAPABILITY_IAM --parameter-overrides BranchName=main
    ```
 
 4. Push to the branch, or choose **Release change** on the pipeline (`PipelineUrl` in the stack outputs). Each run stops at the **Approve** step until someone approves it in the console.
@@ -184,7 +184,7 @@ Do this once. The pipeline is its own stack, separate from the application.
 | Parameter | Purpose |
 |-----------|---------|
 | `GitHubRepository` | Repository to build, as `owner/name`. |
-| `BranchName` | Pushes to this branch start the pipeline. Default `master`. |
+| `BranchName` | Pushes to this branch start the pipeline. Default `main`. |
 | `AppStackName` | Application stack to deploy. Default `video-transcoder`. |
 | `GitHubConnectionArn` | Name of the Parameter Store parameter holding the connection ARN. |
 | `UploadAccessCodeParameter` | Name of the Parameter Store parameter holding the access code. |
