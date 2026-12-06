@@ -20,7 +20,8 @@ phases:
       - sam package --s3-bucket "$ARTIFACT_BUCKET" --s3-prefix packages --output-template-file packaged.yaml
       # Parameter values for the Deploy stage. The access code comes from
       # Parameter Store (see the project's environment variables).
-      - python -c "import json, os; json.dump({'Parameters': {'UploadAccessCode': os.environ['UPLOAD_ACCESS_CODE']}}, open('template-config.json', 'w'))"
+      - |
+        python -c "import json, os; json.dump({'Parameters': {'UploadAccessCode': os.environ['UPLOAD_ACCESS_CODE']}}, open('template-config.json', 'w'))"
 artifacts:
   files:
     - packaged.yaml
