@@ -73,6 +73,8 @@ Voices are Polly's generative voices where the language has one, then neural, th
 
 Tick **Let me check the translation before the dub is made** when uploading (or upload to `input/review/` instead of `input/`). When the translation is ready the video shows as *Needs review* in the list. The review page shows the original and the translation side by side; correct any lines, then approve or reject. A review can wait for up to 7 days.
 
+A line you correct is kept exactly as you wrote it. If it is too long for its time slot it is spoken faster, and the next line may start slightly late, but it is never reworded.
+
 ### Web page
 
 | Part | Where | Notes |

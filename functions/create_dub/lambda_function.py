@@ -13,6 +13,8 @@ If a segment takes longer to say than the time available:
 3. If it is still too long after that, it is spoken at the fastest allowed
    speed and the following segments start slightly late rather than overlap.
 
+A line that a reviewer corrected is never reworded; it skips step 2.
+
 Polly's newer voices do not support the SSML "max-duration" feature the
 original version of this project relied on, which is why the fitting is done
 here instead.
@@ -237,18 +239,23 @@ def lambda_handler(event, context):
         segment = segments[index]
         if not segment["translated"].strip():
             return None, 100, None
+        # A line a person corrected is theirs to word: never reword it, only
+        # speed it up, even if that means the next line starts a little late.
+        send_back = may_send_back and not segment.get("reviewed")
         return fit_segment(
-            speaker, segment["translated"], available_seconds(segments, index), may_send_back
+            speaker, segment["translated"], available_seconds(segments, index), send_back
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
         results = list(pool.map(fit, range(len(segments))))
 
+    # Segments to send back for rewording: too long, and no speech was made
+    # for them (fit_segment only skips the speech when sending back is allowed).
     too_long = 0
-    for segment, (_, speed_percent, overrun) in zip(segments, results):
+    for segment, (pcm, speed_percent, overrun) in zip(segments, results):
         segment["speed_percent"] = speed_percent
         segment.pop("overrun", None)
-        if overrun:
+        if overrun and pcm is None:
             segment["overrun"] = overrun
             too_long += 1
 
@@ -271,7 +278,7 @@ def lambda_handler(event, context):
             ContentType="application/json; charset=utf-8",
         )
 
-    if too_long and may_send_back:
+    if too_long:
         # Hand the long segments back for a shorter wording, then run again.
         save_segments()
         print(f"Attempt {attempt}: {too_long} segments too long; asking for shorter wording")

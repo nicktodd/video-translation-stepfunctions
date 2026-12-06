@@ -271,7 +271,7 @@ def shorten(job):
     """Rewrites the segments the dubbing step marked as too long to speak."""
     bucket = job["bucket"]
     data = _read_json(bucket, job["segments_key"])
-    too_long = [s for s in data["segments"] if s.get("overrun")]
+    too_long = [s for s in data["segments"] if s.get("overrun") and not s.get("reviewed")]
 
     rewritten = {}
     if too_long and data.get("translation_engine") == "claude":

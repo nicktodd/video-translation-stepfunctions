@@ -251,6 +251,61 @@ def test_a_large_overrun_is_spoken_at_top_speed_as_a_last_resort():
     assert create_dub.duration(pcm) == pytest.approx(3.0 * 100 / create_dub.MAX_SPEED_PERCENT, abs=0.01)
 
 
+class FakeStore:
+    """An in-memory stand-in for the S3 client used by create_dub's handler."""
+
+    def __init__(self, segments):
+        self.objects = {"work/j/segments.json": json.dumps(segments).encode()}
+
+    def get_object(self, Bucket, Key):
+        import io
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.objects[Key] = Body
+
+
+DUB_JOB = {"bucket": "media", "segments_key": "work/j/segments.json", "audio_key": "work/j/audio.wav",
+           "audio_cache_prefix": "work/j/speech/", "voices": [{"engine": "generative", "voice_id": "Sergio"}],
+           "original_subtitles_key": "work/j/original.srt", "translated_subtitles_key": "work/j/translated.srt"}
+
+
+def run_dub(monkeypatch, segments, attempt=0):
+    store = FakeStore({"translation_engine": "claude", "segments": segments})
+    monkeypatch.setattr(create_dub, "_client", lambda name: store)
+    monkeypatch.setattr(create_dub, "choose_voice", lambda *args: FakeSpeaker())
+    result = create_dub.lambda_handler({"job": DUB_JOB, "dub": {"attempt": attempt}}, None)
+    return result, store, json.loads(store.objects["work/j/segments.json"])["segments"]
+
+
+def test_long_lines_are_sent_back_but_a_reviewers_wording_is_kept(monkeypatch):
+    long_text = "x" * 30   # 3 seconds of speech for a 1 second slot
+    result, store, saved = run_dub(monkeypatch, [
+        {"id": 1, "start": 0.0, "end": 1.0, "original": "a", "translated": long_text},
+        {"id": 2, "start": 1.0, "end": 2.0, "original": "b", "translated": long_text, "reviewed": True},
+        {"id": 3, "start": 2.0, "end": 3.0, "original": "c", "translated": "ok"}])
+    assert result["needs_shortening"] is True and result["too_long_count"] == 1
+    assert "overrun" in saved[0] and "overrun" not in saved[1]
+    assert "work/j/audio.wav" not in store.objects   # nothing is built until the wording is settled
+
+
+def test_the_dub_is_built_when_only_reviewed_lines_run_long(monkeypatch):
+    result, store, saved = run_dub(monkeypatch, [
+        {"id": 1, "start": 0.0, "end": 1.0, "original": "a", "translated": "x" * 30, "reviewed": True},
+        {"id": 2, "start": 1.0, "end": 2.0, "original": "b", "translated": "ok"}])
+    assert result["needs_shortening"] is False and result["late_count"] == 1
+    assert saved[0]["translated"] == "x" * 30 and saved[0]["speed_percent"] == create_dub.MAX_SPEED_PERCENT
+    assert "x" * 30 in store.objects["work/j/translated.srt"].decode()
+    assert store.objects["work/j/audio.wav"][:4] == b"RIFF"
+
+
+def test_after_the_last_attempt_long_lines_are_spoken_fast_instead(monkeypatch):
+    result, store, _ = run_dub(monkeypatch, [
+        {"id": 1, "start": 0.0, "end": 1.0, "original": "a", "translated": "x" * 30}],
+        attempt=create_dub.MAX_SHORTEN_ROUNDS)
+    assert result["needs_shortening"] is False and "work/j/audio.wav" in store.objects
+
+
 def test_clips_are_placed_at_their_start_times_and_never_overlap():
     second = bytes(create_dub.BYTES_PER_SECOND)
     segments = [{"start": 1.0, "end": 2.0}, {"start": 2.5, "end": 3.0}, {"start": 3.0, "end": 4.0}, {"start": 9.0, "end": 9.5}]
